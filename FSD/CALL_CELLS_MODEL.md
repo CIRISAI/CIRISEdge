@@ -220,18 +220,19 @@ the stream so that it can pass it on.
 
 The list this section gave, with what stands on branch `alm/asks` against each line. "Run" means
 the two calls at the call core: 50 and 101 real cores in one process, linked as the cut says
-(`call::core::tests::big`). Whole nodes have not run them yet.
+(`call::core::tests::big`). What whole call nodes show is below the table.
 
 | | What was needed | What the code has |
 |---|---|---|
-| 1 | Attendees, streams and what goes with them bounded by the roster, 256 | Done. The host is not yet told when a list is refused. |
+| 1 | Attendees, streams and what goes with them bounded by the roster, 256 | Done. A list of more is refused by name before anything moves. |
 | 2 | Above one cell a member asks for links to its cell and its contacts | Done (`call::cut`, `planned_links`). |
 | 3 | A stream is asked for along the links | Done: `Wants`, control kind `0x0E`. A viewer asks the neighbour nearest the publisher by the cut and, of those equally near, the one it takes the fewest streams from. |
 | 4 | A stream may be 5 deep, and an offer names that many ancestors | Done for a call of more than 16. At 100,000 the depth has to follow the size of the call (8.6). |
 | 5 | A publisher sends nobody a copy unasked | Done for a call of more than 16. |
 | 6 | A binding goes where it is lacked, and a new key's binding is passed on | Done for a call of more than 16: bindings by name, control kinds `0x0F` and `0x10`. |
 | 7 | A stream is offered where it can be used | Done for a call of more than 16: to those who take it, those who asked, and four a second in turn to the rest. |
-| 8 | The hosts: relaying on, and a viewer asks for what it shows at the size it shows it | The hosts'. |
+| 8 | The hosts: relaying on, and a viewer asks for what it shows at the size it shows it | The hosts'. Where the devices do not relay, line 9 carries the class. |
+| 9 | A viewer that nobody gives a stream is not left without it | Done for a call of more than 16: a stream that the node's viewer shows and nobody has offered for 5 s makes the call ask its node for a link to the publisher, and again every 5 s. Not where the stream is offered by a relay that is full. No new message. |
 
 What the run measured, against the tables:
 
@@ -245,9 +246,31 @@ What the run measured, against the tables:
   teacher in 13 s, nearly all of it bindings. By name it is 1.1 MB from the busiest member and some
   180 KB from the average one, and the phone's whole control traffic fell from 154 KB to 25 KB.
 
-What is left for the two calls: whole nodes (being let in takes a real group, 8.5); a class whose
-students are on devices that do not relay; and a standby parent, which sends a viewer of the small
-picture a second copy of all it takes.
+**With whole call nodes** (`mesh::wire::call::tests`: each member a node's whole call with its
+keys, group, sender and pacer, links keyed by the real handshake and sealed, 50 or 101 of them in
+one process):
+
+- **The class holds.** Five pictures a second from everybody; in the five seconds counted the
+  teacher's host is handed every picture of all 49 students, every student's host every picture of
+  the teacher, whole, and no student's host a picture of another student. 483 links.
+- **The class holds where no device relays.** The teacher has 19 links by the cut. No ask finds a
+  way, 30 links come up because a call asked for them (line 9), and the count is the same. At the
+  call core the last student's first picture reached the teacher 6.0 s after the streams were
+  published, against 2.5 s where the devices relay: the five seconds are the wait of line 9.
+- **The phone's stream does not hold yet.** All 100 viewers have a first picture within 1.6 s and
+  are handed pictures for six seconds. The phone's uplink is 220 kbit/s in that run, its pacer reads
+  the line as a node's does, and its encoder does as it is told. The phone's call is never told its
+  line is full: it sends to two members, then to as many as nine; the queue on the line grows, the
+  pictures come late and then not at all; the encoder is told to make them smaller after 14 s. A
+  node's call reads three signs of a full uplink: what stands in the link layer's own queue, control
+  messages that wait for their proof, and what the pacer makes of the far ends' reports. The
+  in-memory network of that run has no queue in the link layer and carries control messages beside
+  the line, so two of the three cannot show there; the third did, too late. Whether a real phone
+  holds to one copy is therefore known from the call core only.
+
+What is left for the two calls: the phone's stream with whole nodes; both over the mesh and
+between devices (being let in takes a real group, 8.5); and a standby parent, which sends a viewer
+of the small picture a second copy of all it takes.
 
 ### 8.5 What these tables do not cover
 

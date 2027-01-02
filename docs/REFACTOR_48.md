@@ -30,11 +30,27 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
 - **Two calls are the gate of the release** (CIRISEdge#1325). A class of 50 whose teacher shows all the students at
   once. And one slow phone's stream taken by 100 viewers: the phone sends one copy, to an ordinary member's device, and
   everybody else takes the stream from that device and from those behind it. Up to 47.11.2 a call is built for 16
-  people with every pair linked. On this line both calls hold where the call cores of 50 and of 101 members run in one
-  process, linked as the call's cut says (`call::core::tests::big`: two tests, run by name because they are slow).
-  **Neither has run with whole nodes, over the mesh or between devices**, and the two boxes below stay open until they
-  have. A call of 16 or fewer is on the wire as it was. What stopped them, each by its place in the code, what the model
-  says of the links they need, and what was built are in [`FSD/CALL_CELLS_MODEL.md`](../FSD/CALL_CELLS_MODEL.md),
+  people with every pair linked. Where they stand on this line:
+  - **The class holds with whole call nodes in one process** (`mesh::wire::call::tests`, run by name because they are
+    slow). Every member is a node's whole call, with its keys, its group, its sender and its pacer; every link is keyed
+    by the real handshake and sealed; the links are those of the call's cut. The teacher's host is handed every picture
+    of all 49 students and every student's host every picture of the teacher. It holds where every device relays, and
+    where none does. Where none does, no ask along the links finds a way, and a call that nobody has offered a stream
+    for five seconds asks its node for a link to the stream's publisher: 30 links came up so, and the teacher ended
+    with a link to every student.
+  - **The phone's stream holds where the call cores of 101 members run in one process** (`call::core::tests::big`):
+    all 100 viewers are handed it and the phone sends to one member. **With whole call nodes it does not hold yet.**
+    The stream reaches all 100 viewers within 1.6 s and all of them are handed pictures for six seconds. But on an
+    uplink of 220 kbit/s, which carries one copy, the phone's call is never told that its line is full: it sends to
+    two members, then to as many as nine, the pictures come late and then not at all, and the encoder is told to make
+    them smaller only after 14 s. Two of the three signs a node's call reads of a full uplink are not in the in-memory
+    network that run uses (what stands in the link layer's own queue, and control messages that share the line), so
+    the run says less about a real phone than it looks; the third, the pacer's own reading of the line, is in it and
+    came too late. That is open work, not a result to lean on either way.
+  - **Neither has run over the mesh or between devices**, and the two boxes below stay open until they have.
+
+  A call of 16 or fewer is on the wire as it was. What stopped the two calls, each by its place in the code, what the
+  model says of the links they need, and what was built are in [`FSD/CALL_CELLS_MODEL.md`](../FSD/CALL_CELLS_MODEL.md),
   section 8.
 
 **Where it lives now**
