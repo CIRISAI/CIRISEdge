@@ -1643,6 +1643,10 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     // queue on the uplink was, and what the far ends said of the line.
     let mut queued: Vec<u64> = Vec::new();
     let mut lines: Vec<Option<(u64, u64)>> = Vec::new();
+    // What the phone's pacer held to: the rate in force and what it leaves
+    // media (kbit/s), the pictures' chunks that wait in it, and those it has
+    // thrown away as too old and as too many.
+    let mut paced: Vec<(Option<u64>, Option<u64>, u32, u64, u64)> = Vec::new();
     let mut copies: Vec<usize> = Vec::new();
     let mut sizes: Vec<usize> = Vec::new();
     let mut seeing: Vec<usize> = Vec::new();
@@ -1682,6 +1686,14 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
                     l.through_bps.map_or(0, |b| b.round() as u64 / 1_000),
                 )
             }));
+            let b = *phone.budget.borrow();
+            paced.push((
+                b.rate_bps.map(|r| r / 1_000),
+                b.media_bps.map(|r| r / 1_000),
+                b.queued[2],
+                b.stale[2],
+                b.overflow[2],
+            ));
         }
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1704,8 +1716,14 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         .wire
         .call_counters()
         .into_iter()
-        .filter(|(k, c)| *c > 0 && (k.starts_with("alm_") || k.starts_with("call_")))
+        .filter(|(_, c)| *c > 0)
         .collect();
+    let node_said = phone.wire.counts();
+    println!(
+        "the phone's pacer, each second (rate and media kbit/s, chunks of pictures waiting, thrown away as old, \
+         as too many): {paced:?}; the phone's node counted {node_said:?}; its datagrams: {:?}",
+        w.net.datagram_stats(phone.hash),
+    );
     println!(
         "stream to {} viewers over the wire: {links} links; in each second the phone sent media to {copies:?} \
          members, a picture was {sizes:?} bytes, {seeing:?} viewers were handed one, {queued:?} ms stood on the \
