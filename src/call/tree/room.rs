@@ -667,6 +667,9 @@ pub(super) struct AlmState {
     /// 45.4 — the call's egress budget is in force (its rate set), as the
     /// watch tick last read it.
     budget_in_force: bool,
+    /// What that budget leaves media (bits/s on the wire) while it is in
+    /// force: see [`Self::line_verdict`].
+    line_bps: Option<f64>,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
     /// Test seam: rows DR, STALE and AGE off (the backlog is still read).
@@ -923,6 +926,7 @@ impl AlmState {
             uplink_stall_seen_ms: None,
             relay_hold: false,
             budget_in_force: false,
+            line_bps: None,
             drain: UplinkDrain::default(),
             drain_off_for_test: false,
             pending_out: Vec::new(),
@@ -1098,6 +1102,38 @@ impl AlmState {
     pub(super) fn set_budget_in_force(&mut self, on: bool) {
         self.budget_in_force = on;
         self.update_relay_hold();
+    }
+
+    /// The watch tick's reading of what the budget leaves media (bits/s on
+    /// the wire); `None`: no budget is in force.
+    pub(super) fn set_line(&mut self, media_bps: Option<f64>) {
+        let line = media_bps.filter(|m| m.is_finite() && *m >= 0.0);
+        let bound = |l: Option<f64>| l.is_some() && many_cells(self.members.len());
+        if bound(line) && !bound(self.line_bps) {
+            self.label(super::labels::ALM_LINE_BOUND);
+        }
+        self.line_bps = line;
+    }
+
+    /// What this node's line carries, where that is known and the call is
+    /// larger than one cell: the most it commits of its uplink, its own
+    /// stream and what it passes on together.
+    ///
+    /// The node's budget knows the line from what the far ends say came
+    /// through, and the pacer holds everything the node sends to it. What is
+    /// over it the pacer throws away, a part of every copy, and the tree's
+    /// own meter sees none of that: it counts what was handed to the pacer.
+    /// So a node on a narrow line went on admitting, and every copy of its
+    /// stream came in pieces (a phone on 220 kbit/s sent to nine members and
+    /// none was handed a whole picture). With this the window reads as the
+    /// budget does, and what is over it is shed as at any other verdict:
+    /// standbys first, the last child of an own stream never.
+    ///
+    /// A call of one cell is left as it was. There every member takes a
+    /// stream from its publisher, a member that is shed has nobody else to
+    /// take it from, and the picture is made smaller for all.
+    fn line_verdict(&self) -> Option<f64> {
+        self.line_bps.filter(|_| many_cells(self.members.len()))
     }
 
     /// 45.4 — whether this node holds all relay work now.
@@ -1787,6 +1823,7 @@ impl AlmState {
             uplink_stall_seen_ms: _,
             relay_hold: _,
             budget_in_force: _,
+            line_bps: _,
             drain: _,
             drain_off_for_test: _,
             estimate_age_ms: _,
@@ -3104,6 +3141,10 @@ impl AlmState {
     fn fold_egress_window(&mut self, now: u64, mut w: EgressWindow) -> Vec<Outgoing> {
         let mut out = Vec::new();
         let one = self.own_rate.costs().0 as f64;
+        if let Some(line) = self.line_verdict() {
+            w.congested = true;
+            w.capacity_bps = Some(w.capacity_bps.map_or(line, |c| c.min(line)));
+        }
         if self.uplink_stall {
             w.congested = true;
             w.capacity_bps = Some(w.capacity_bps.map_or(one, |c| c.min(one)));
@@ -4310,7 +4351,7 @@ impl RoomTree {
             }
             TreeIn::Estimate {
                 rate_bps,
-                media_bps: _,
+                media_bps,
                 stall,
                 backlog_ms,
                 estimate_age_ms,
@@ -4318,6 +4359,7 @@ impl RoomTree {
                 self.st.estimate_age_ms = estimate_age_ms;
                 self.st.observe_uplink_backlog(backlog_ms);
                 self.st.set_budget_in_force(rate_bps.is_some());
+                self.st.set_line(media_bps.filter(|_| rate_bps.is_some()));
                 self.st.set_uplink_stall(stall);
             }
             TreeIn::Leg { m, queue_ms, busy } => {

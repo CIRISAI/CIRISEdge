@@ -91,6 +91,10 @@ pub const ALM_WANT_TAKEN: &str = "alm_want_taken";
 /// for a link to the stream's publisher.
 pub const ALM_LINK_WANTED: &str = "alm_link_wanted";
 
+/// Count: in a call of more than one cell, what the node's budget leaves media
+/// became the most this node commits of its uplink. Counted when it begins.
+pub const ALM_LINE_BOUND: &str = "alm_line_bound";
+
 /// G8 — this node's uplink stalled: its legs' Channels held messages
 /// unproved past `UPLINK_STALL_MS` on two legs or more. Counted on the rise.
 pub const ALM_UPLINK_STALL: &str = "alm_uplink_stall";

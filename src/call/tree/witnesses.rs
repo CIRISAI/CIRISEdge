@@ -72,6 +72,10 @@ pub(super) struct Room {
     pub late: BTreeMap<usize, u64>,
     /// Members whose cap lifted: their budget stays in force, no stall.
     pub budget_only: BTreeSet<usize>,
+    /// Members whose budget is in force and leaves media so much (bits/s),
+    /// with no stall and nothing standing in a queue: a pacer that holds
+    /// what the node sends to what its line carries.
+    pub line: BTreeMap<usize, f64>,
     /// Every frame sent, in order: `(at ms, from, to, frame)`.
     pub sent: Vec<(u64, usize, usize, CallFrameOwned)>,
     /// Every ask to take a stream, in order: `(at ms, from, to, stream, hops)`.
@@ -137,6 +141,7 @@ impl Room {
             capped: BTreeSet::new(),
             late: BTreeMap::new(),
             budget_only: BTreeSet::new(),
+            line: BTreeMap::new(),
             sent: Vec::new(),
             wants: Vec::new(),
             other: Vec::new(),
@@ -390,11 +395,12 @@ impl Room {
             // lifts), else nothing in force.
             let capped = self.capped.contains(&i);
             let budget = capped || self.budget_only.contains(&i);
+            let line = self.line.get(&i).copied();
             self.event(
                 i,
                 TreeIn::Estimate {
-                    rate_bps: budget.then_some(300_000.0),
-                    media_bps: budget.then_some(250_000.0),
+                    rate_bps: line.map(|l| l * 1.1).or(budget.then_some(300_000.0)),
+                    media_bps: line.or(budget.then_some(250_000.0)),
                     stall: capped,
                     backlog_ms: capped.then_some(900),
                     estimate_age_ms: 0,
@@ -2274,4 +2280,154 @@ fn a_stream_that_ended_is_not_asked_for() {
         "nobody is asked for a stream that is over"
     );
     assert_eq!(links_wanted(&r, 2), Vec::<MemberIx>::new());
+}
+
+/// P and five members next to it, every pair of the six linked, in a call of
+/// `call` members; all six pass streams on. P publishes.
+fn six_around_a_publisher(call: usize) -> (Room, StreamId) {
+    let all: Vec<usize> = (0..call).collect();
+    let mut r = Room::unlinked(call, &all);
+    for a in 0..6 {
+        for b in (a + 1)..6 {
+            r.link(a, b);
+            r.event(a, TreeIn::AsksWhole(ix(b)));
+            r.event(b, TreeIn::AsksWhole(ix(a)));
+        }
+    }
+    let sp = r.publish(0);
+    (r, sp)
+}
+
+/// How many times member `i` counted `label`.
+fn counted(r: &Room, i: usize, label: &str) -> usize {
+    let of = r.other.iter().filter(|(at, _)| *at == i);
+    of.filter(|(_, o)| matches!(o, TreeOut::Count(l) if *l == label))
+        .count()
+}
+
+/// The members P sends its own stream to as a primary.
+fn copies(r: &Room) -> Vec<MemberIx> {
+    let of = r.nodes[0].own_children().into_iter();
+    of.filter(|(_, role)| *role == Role::Primary)
+        .map(|(m, _)| m)
+        .collect()
+}
+
+/// How many chunks of `stream` each of the five around P is handed in `ms`.
+fn handed_in(r: &mut Room, ms: u64, stream: StreamId) -> Vec<u64> {
+    let before: Vec<u64> = (1..6).map(|i| got_all(r, i, stream)).collect();
+    r.run(ms, &[(0, stream)]);
+    (1..6)
+        .map(|i| got_all(r, i, stream) - before[i - 1])
+        .collect()
+}
+
+/// **A publisher on a narrow line sends as many copies as the line carries,
+/// and the rest take the stream from those.** A call of 20. P's stream is
+/// 38 kbit/s, and all five members next to P take it from P. Then P's budget
+/// comes into force and leaves media 60 kbit/s: one copy and not two. P
+/// keeps one child and sheds four, and all five are handed every chunk as
+/// before, four of them over the one P kept. With 110 kbit/s P keeps two.
+/// Nothing stalls and no queue stands anywhere in this run: the pacer holds
+/// the node to its line, and the budget's rate is all the tree has to go by.
+///
+/// A member with a standby parent is handed every chunk twice here: the
+/// standby sends the base layer, and all of this run's chunks are that.
+///
+/// Would catch: a phone on 220 kbit/s that sent its stream to nine members,
+/// each a part of every picture, so that none of a hundred viewers was
+/// handed a whole one (measured with whole call nodes, before this).
+#[test]
+fn a_publisher_on_a_narrow_line_sends_as_many_copies_as_it_carries() {
+    let (mut r, sp) = six_around_a_publisher(20);
+    r.run(20_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5, "with no limit all five take it from P");
+    let bound = |r: &Room| counted(r, 0, super::labels::ALM_LINE_BOUND);
+    assert_eq!(bound(&r), 0);
+
+    r.line.insert(0, 60_000.0);
+    r.run(15_000, &[(0, sp)]);
+    assert_eq!(
+        copies(&r).len(),
+        1,
+        "one copy fits 60 kbit/s: {:?}",
+        copies(&r)
+    );
+    assert_eq!(bound(&r), 1, "counted when it begins, and once");
+    // 16 chunks a second: 80 in five seconds, to each of the five.
+    let handed = handed_in(&mut r, 5_000, sp);
+    assert!(
+        handed.iter().all(|n| *n >= 80),
+        "all five are handed it: {handed:?}"
+    );
+    let direct = (1..6).filter(|m| r.primary(*m, sp) == Some(0)).count();
+    assert_eq!(direct, 1, "four take it from the one P kept");
+
+    r.line.insert(0, 110_000.0);
+    r.run(40_000, &[(0, sp)]);
+    assert_eq!(
+        copies(&r).len(),
+        2,
+        "two copies fit 110 kbit/s: {:?}",
+        copies(&r)
+    );
+    let handed = handed_in(&mut r, 5_000, sp);
+    assert!(
+        handed.iter().all(|n| *n >= 80),
+        "all five are handed it: {handed:?}"
+    );
+}
+
+/// **In a call of one cell the line sheds nobody.** The same six, and the
+/// call is those six. P's budget leaves media 60 kbit/s, and P goes on
+/// sending to all five: there a member takes a stream from its publisher,
+/// and the picture is made smaller for all instead.
+///
+/// Would catch: the rule for a large call applied to a call of 16 or fewer,
+/// where a member that is shed loses the picture and the sound with it.
+#[test]
+fn a_narrow_line_sheds_nobody_in_a_call_of_one_cell() {
+    let (mut r, sp) = six_around_a_publisher(6);
+    r.run(20_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5);
+    r.line.insert(0, 60_000.0);
+    r.run(20_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5, "as before: {:?}", copies(&r));
+    assert_eq!(counted(&r, 0, super::labels::ALM_LINE_BOUND), 0);
+}
+
+/// **A member on a narrow line passes on what its line carries.** A call of
+/// 20. R takes P's stream and three members take it from R; they have no
+/// link to P. R's budget leaves media 60 kbit/s, which is one copy. R keeps
+/// one of the three and sheds two, which take the stream from that one.
+///
+/// Would catch: a relay that went on sending three copies into a line that
+/// carries one, each a third of the stream.
+#[test]
+fn a_relay_on_a_narrow_line_passes_on_as_many_copies_as_it_carries() {
+    let all: Vec<usize> = (0..20).collect();
+    let mut r = Room::unlinked(20, &all);
+    // 0 = P, 1 = R, 2..5 take it from R and are linked among themselves.
+    let mut pairs = vec![(0, 1), (1, 2), (1, 3), (1, 4)];
+    pairs.extend([(2, 3), (2, 4), (3, 4)]);
+    for (a, b) in pairs {
+        r.link(a, b);
+        r.event(a, TreeIn::AsksWhole(ix(b)));
+        r.event(b, TreeIn::AsksWhole(ix(a)));
+    }
+    let sp = r.publish(0);
+    r.run(20_000, &[(0, sp)]);
+    let from_r = |r: &Room| (2..5).filter(|m| r.primary(*m, sp) == Some(1)).count();
+    assert_eq!(from_r(&r), 3, "with no limit all three take it from R");
+
+    r.line.insert(1, 60_000.0);
+    r.run(15_000, &[(0, sp)]);
+    assert_eq!(from_r(&r), 1, "one copy fits R's line");
+    let before: Vec<u64> = (2..5).map(|i| got_all(&r, i, sp)).collect();
+    r.run(5_000, &[(0, sp)]);
+    let handed: Vec<u64> = (2..5).map(|i| got_all(&r, i, sp) - before[i - 2]).collect();
+    assert!(
+        handed.iter().all(|n| *n >= 80),
+        "all three are handed it: {handed:?}"
+    );
 }
