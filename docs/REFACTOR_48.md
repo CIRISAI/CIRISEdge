@@ -29,9 +29,13 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
   for is CIRISEdge#1320; the owner's open decisions are CIRISEdge#1311.
 - **Two calls are the gate of the release** (CIRISEdge#1325). A class of 50 whose teacher shows all the students at
   once. And one slow phone's stream taken by 100 viewers: the phone sends one copy, to an ordinary member's device, and
-  everybody else takes the stream from that device and from those behind it. Neither works today: a call is built for 16
-  people with every pair linked. What stops them, each by its place in the code, what the model says of the links they
-  need, and the order of the work are in [`FSD/CALL_CELLS_MODEL.md`](../FSD/CALL_CELLS_MODEL.md), section 8.
+  everybody else takes the stream from that device and from those behind it. Up to 47.11.2 a call is built for 16
+  people with every pair linked. On this line both calls hold where the call cores of 50 and of 101 members run in one
+  process, linked as the call's cut says (`call::core::tests::big`: two tests, run by name because they are slow).
+  **Neither has run with whole nodes, over the mesh or between devices**, and the two boxes below stay open until they
+  have. A call of 16 or fewer is on the wire as it was. What stopped them, each by its place in the code, what the model
+  says of the links they need, and what was built are in [`FSD/CALL_CELLS_MODEL.md`](../FSD/CALL_CELLS_MODEL.md),
+  section 8.
 
 **Where it lives now**
 
