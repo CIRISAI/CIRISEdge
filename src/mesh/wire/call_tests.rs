@@ -1589,6 +1589,43 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 #[tokio::test(start_paused = true)]
 #[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
 async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_one_copy() {
+    phones_stream(None).await;
+}
+
+/// **The phone's one relay stops, and the stream comes back.** The same call
+/// as the run above. At the twelfth second the one member the phone sends to
+/// stops as a device does that loses its power: nothing of it arrives any
+/// more, nothing reaches it, its links stay up and nobody is told
+/// ([`World::stop`]). Every path to the stream ran through it.
+///
+/// The phone's sender reads the far end of that leg as silent five seconds
+/// on and tells the call, which gives the member up and lets the next one
+/// in. The viewers that took the stream from it ask it again, get no answer,
+/// and look for another way. The run holds that the phone gave one member up
+/// as silent, that it sends to nobody for two seconds at most, and that
+/// every viewer that lives is handed a picture in every second from
+/// [`BACK_AFTER_S`] seconds after the stop.
+///
+/// Would catch: a member that leaves a sender's books only when it
+/// unsubscribes, its link closes or the uplink is short, so that a phone
+/// went on sending its one copy to a relay that had stopped and refused
+/// everybody else; a viewer that reads a relay that stopped as a stream with
+/// nothing to say; and a viewer that asks a standby that stopped to take
+/// over, for good (CIRISEdge#1332). Before these, nobody was handed a
+/// picture again for as long as the relay's links stayed up.
+#[tokio::test(start_paused = true)]
+#[ignore = "the phone's stream with its relay stopped (CIRISEdge#1332): slow, run with --ignored"]
+async fn one_phones_stream_over_the_nodes_wire_comes_back_when_its_relay_stops() {
+    phones_stream(Some(12)).await;
+}
+
+/// How long after the relay stopped every viewer that lives is handed a
+/// picture in every second again.
+const BACK_AFTER_S: usize = 12;
+
+/// The phone's stream with whole nodes. `stop`: the second at which the
+/// member the phone sends the most to stops.
+async fn phones_stream(stop: Option<u32>) {
     // When, what it had counted, the legs it sent to, what stood on its line
     // (for good, and now), and what its budget left media (kbit/s).
     type Change = (u64, Vec<u64>, Vec<usize>, Option<(u64, u64)>, Option<u64>);
@@ -1601,7 +1638,6 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     // wire and 213 on the line with each datagram's framing.
     const LINE_BPS: u64 = 300_000;
     const BEST: u64 = crate::call::fair::LEAST_TARGET_BPS / 8 / 14;
-    const PICTURES: u32 = 420;
     const LAST: u32 = 42;
     // `LOG=ciris_edge::alm_decision=debug` writes every tree's decisions.
     if let Ok(filter) = std::env::var("LOG") {
@@ -1617,12 +1653,12 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     };
     let line_bps = 1_000 * from_env("LINE", LINE_BPS / 1_000);
     let largest = from_env("PICTURE", BEST);
-    // `STOP=12`: at that second the member the phone sends the most to stops
-    // as a device does that loses its power, with its links up
-    // ([`World::stop`]). Another measurement: for how many seconds the
-    // viewers are without a picture (CIRISEdge#1332). The member that
-    // stopped is not counted as a viewer.
-    let stop_at = u32::try_from(from_env("STOP", u64::MAX)).ok();
+    // `STOP=20` stops the member the phone sends the most to at another
+    // second, for a measurement. The member that stopped is not counted as a
+    // viewer.
+    let stop_at = u32::try_from(from_env("STOP", u64::MAX)).ok().or(stop);
+    // `SECONDS=45` makes the run longer, for a measurement.
+    let pictures = 14 * u32::try_from(from_env("SECONDS", 30)).unwrap_or(30);
     let mut stopped: Option<usize> = None;
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
@@ -1729,8 +1765,8 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         "alm_child_silent",
     ];
     let mut changes: Vec<Change> = Vec::new();
-    for t in 0..PICTURES {
-        if t == PICTURES - LAST {
+    for t in 0..pictures {
+        if t == pictures - LAST {
             before = counts();
         }
         if stop_at == Some(t / 14) && stopped.is_none() {
@@ -1872,6 +1908,21 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             .all(|s| u64::try_from(*s).ok() == Some(largest)),
         "the phone was told to make its picture smaller: {sizes:?}"
     );
+    let Some(at) = stop_at.and_then(|s| usize::try_from(s).ok()) else {
+        return;
+    };
+    assert!(stopped.is_some(), "nobody was stopped");
+    assert_eq!(
+        said.get("alm_child_silent"),
+        Some(&1),
+        "the phone gave one member up as silent: {said:?}"
+    );
+    let back = seeing.iter().skip(at + BACK_AFTER_S);
+    assert!(
+        back.clone().all(|n| *n == N - 2),
+        "{BACK_AFTER_S} s after the stop not every viewer that lives is handed a picture in every second: {seeing:?}"
+    );
+    assert!(back.count() >= 3, "the run ends too soon after the stop");
 }
 
 /// Two members each in a call of its own, each naming the other as an attendee:
