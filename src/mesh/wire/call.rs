@@ -1480,6 +1480,7 @@ impl CallWire {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // the start of a call, in its order
     fn start(
         &self,
         spec: &JoinSpec,

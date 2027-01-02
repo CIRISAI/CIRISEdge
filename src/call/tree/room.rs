@@ -1436,7 +1436,7 @@ impl AlmState {
                 && self.members.contains(m)
                 && self.asks_whole.contains(m)
                 && Some(*m) != publisher
-                && !asked_me.is_some_and(|w| w.get(m).is_some_and(|x| x.until > self.now))
+                && asked_me.is_none_or(|w| w.get(m).is_none_or(|x| x.until <= self.now))
         };
         let mut list: Vec<MemberIx> = Vec::new();
         if let Some(near) = publisher.and_then(|p| self.toward.get(&p)) {
@@ -3431,14 +3431,14 @@ impl AlmState {
                     .filter(|(_, skip, _)| !skip.contains(peer))
                     .map(|(s, _, _)| *s)
                     .collect();
-                let offered = self.offered_now(peer, &open);
+                let offered = self.offered_now(*peer, &open);
                 let mut frames: Vec<&CallFrameOwned> = own_frame
                     .iter()
                     .chain(share_frames.iter())
                     .chain(
                         relay_offers
                             .iter()
-                            .filter(|(s, _, f)| offered.contains(s) && self.reads_offer(peer, f))
+                            .filter(|(s, _, f)| offered.contains(s) && self.reads_offer(*peer, f))
                             .map(|(_, _, f)| f),
                     )
                     .collect();
@@ -3563,16 +3563,16 @@ impl AlmState {
     /// Whether `peer` is owed the offer of the stream `s` every offer period:
     /// it takes the stream here, it asked for it, or it is an end of a build
     /// that cannot ask.
-    fn owes_offer(&self, s: StreamId, peer: &MemberIx) -> bool {
-        !self.asks_whole.contains(peer)
+    fn owes_offer(&self, s: StreamId, peer: MemberIx) -> bool {
+        !self.asks_whole.contains(&peer)
             || self
                 .relays
                 .get(&s)
-                .is_some_and(|a| a.role_of(peer).is_some())
+                .is_some_and(|a| a.role_of(&peer).is_some())
             || self
                 .wanted_by
                 .get(&s)
-                .is_some_and(|w| w.get(peer).is_some_and(|x| x.until > self.now))
+                .is_some_and(|w| w.get(&peer).is_some_and(|x| x.until > self.now))
     }
 
     /// Which of `streams`, which this node passes on, are offered to `peer` in
@@ -3582,7 +3582,7 @@ impl AlmState {
     /// only for others is offered to nobody unasked: whoever needs it asks. A
     /// member that passes on forty streams for one viewer would otherwise offer
     /// each of them to each of its twenty links every second.
-    fn offered_now(&self, peer: &MemberIx, streams: &[StreamId]) -> BTreeSet<StreamId> {
+    fn offered_now(&self, peer: MemberIx, streams: &[StreamId]) -> BTreeSet<StreamId> {
         let mut now: BTreeSet<StreamId> = BTreeSet::new();
         let mut unasked: Vec<StreamId> = Vec::new();
         for s in streams {
@@ -3605,10 +3605,10 @@ impl AlmState {
     /// Whether `peer` reads the OFFER `f`. An end that did not say its asks are
     /// whole is of a build that refuses one of more than three ancestors, and
     /// that takes no stream deeper than 3 either.
-    fn reads_offer(&self, peer: &MemberIx, f: &CallFrameOwned) -> bool {
+    fn reads_offer(&self, peer: MemberIx, f: &CallFrameOwned) -> bool {
         match f {
             CallFrameOwned::Offer(o) => {
-                o.ancestors.len() <= MAX_ANCESTORS_47 || self.asks_whole.contains(peer)
+                o.ancestors.len() <= MAX_ANCESTORS_47 || self.asks_whole.contains(&peer)
             }
             _ => true,
         }

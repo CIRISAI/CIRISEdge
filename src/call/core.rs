@@ -2866,6 +2866,7 @@ impl CallCore {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per message, in one place
     fn on_control(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<CoreOut>) {
         if let Some(p) = PictureMissing::decode(bytes) {
             match p {
@@ -3328,6 +3329,7 @@ impl CallCore {
 
     /// A binding was accepted, or refused: tell the tree and the host, and pass
     /// a new one on.
+    #[allow(clippy::too_many_lines)] // what follows one binding, in its order
     fn after_binding(
         &mut self,
         now_ms: u64,

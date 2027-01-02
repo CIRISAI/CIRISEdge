@@ -332,12 +332,12 @@ fn a_call_of_one_cell_names_no_binding() {
             "whole, and again after ten seconds"
         );
     }
-    let named = n
+    let by_name = n
         .controls
         .iter()
         .filter(|(_, _, b)| matches!(b.get(1), Some(&HOLDS | &NEEDS)))
         .count();
-    assert_eq!(named, 0);
+    assert_eq!(by_name, 0);
 }
 
 /// A class of 50: the teacher shows all 49 students small, and every student
@@ -350,6 +350,7 @@ fn a_call_of_one_cell_names_no_binding() {
 /// and a table sized for 16 that drops the 65th stream.
 #[test]
 #[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
+#[allow(clippy::cast_precision_loss)] // the bytes and the milliseconds of thirteen seconds
 fn a_class_of_fifty_the_teacher_shows_every_student() {
     const N: usize = 50;
     const TEACHER: usize = 0;
@@ -458,13 +459,12 @@ fn a_class_of_fifty_the_teacher_shows_every_student() {
     // own, a few in turn, and those a member takes from it or asked it for.
     let links = links_in(N);
     let whole_secs = (n.now - T0).div_ceil(1_000);
-    for node in 0..N {
+    for (node, linked) in links.iter().enumerate() {
         let offers = n.controls_kind.get(&(node, OFFER)).copied().unwrap_or(0);
-        let most = 6 * links[node] as u64 * whole_secs;
+        let most = 6 * *linked as u64 * whole_secs;
         assert!(
             offers <= most,
-            "node {node} with {} links sent {offers} offers in {whole_secs} s: {}",
-            links[node],
+            "node {node} with {linked} links sent {offers} offers in {whole_secs} s: {}",
             said(&n, node)
         );
     }

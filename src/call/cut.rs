@@ -177,16 +177,16 @@ impl Plan {
     /// The plan of a call of `members`, in any order and named once or more.
     #[must_use]
     pub fn of(members: &[PeerRef]) -> Self {
-        let mut placed: Vec<(u64, PeerRef)> = members
+        let mut sorted: Vec<(u64, PeerRef)> = members
             .iter()
             .map(|p| (place(p.0.as_bytes()), p.clone()))
             .collect();
-        placed.sort();
-        placed.dedup();
-        let places: Vec<u64> = placed.iter().map(|(at, _)| *at).collect();
+        sorted.sort();
+        sorted.dedup();
+        let places: Vec<u64> = sorted.iter().map(|(at, _)| *at).collect();
         Self {
             links: links(&places),
-            members: placed.into_iter().map(|(_, p)| p).collect(),
+            members: sorted.into_iter().map(|(_, p)| p).collect(),
         }
     }
 

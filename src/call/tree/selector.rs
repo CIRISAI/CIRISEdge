@@ -224,6 +224,7 @@ pub const PICK_BAND: f64 = 0.10;
 
 /// C4 + C6 for one stream at one node.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // what is so of the node, each by itself
 pub struct ParentSelector<P: PeerRef> {
     me: P,
     cfg: ControllerConfig,

@@ -52,6 +52,9 @@ enum Work {
     },
 }
 
+/// Chunks that arrived, by member, stream and layer cell.
+pub(super) type Got = BTreeMap<(usize, StreamId, (u8, u8, u8)), u64>;
+
 /// N trees and the router between them.
 pub(super) struct Room {
     pub nodes: Vec<RoomTree>,
@@ -80,7 +83,7 @@ pub(super) struct Room {
     kinds: BTreeMap<(StreamId, u64), (u8, Layer)>,
     /// How many chunks reached each member, by stream and layer
     /// `(spatial, temporal, quality)`.
-    pub got: BTreeMap<(usize, StreamId, (u8, u8, u8)), u64>,
+    pub got: Got,
     /// How many chunks of no picture codec (`CODEC_OPAQUE`) reached each
     /// member, by stream. They are not counted in `got`.
     pub got_opaque: BTreeMap<(usize, StreamId), u64>,
@@ -1279,7 +1282,7 @@ fn last_subscribe(r: &Room, from: usize, to: usize, stream: StreamId) -> Option<
             }
             _ => None,
         })
-        .last()
+        .next_back()
 }
 
 /// **A listener that takes the sound alone is sent no picture, through a
