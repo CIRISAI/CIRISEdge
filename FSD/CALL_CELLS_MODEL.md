@@ -357,7 +357,11 @@ it takes, and a publisher's line a copy it may not carry.
 - How long it takes to be let in. One change of the group's key lets in everybody who has asked by
   then, and the message that lets a member in carries the whole tree, 382 KB at 50 and 773 KB at
   101. How long the devices take to make and read them is known only from real nodes, and a member
-  that is not in after 60 s gives up (`LET_IN_WITHIN`).
+  that is not in after 60 s gives up (`LET_IN_WITHIN`). One cause of that wait is found and cured:
+  the vouches of a tree were read one for each pass of a round, and a round has four, so from the
+  seventh person on nobody was let in (CIRISEdge#1327). A tree of 50 leaves is now read in the
+  round that reads its Welcome, at the wire with a door that reads late; between real nodes it is
+  not measured yet.
 - The time to the first picture through a relay, and what a contact's leaving costs until the
   second one has taken over.
 - A call of 47 and 48 nodes together. A 47 node cannot attend a call of more than 16, so the larger

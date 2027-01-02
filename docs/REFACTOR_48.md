@@ -72,6 +72,15 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
     viewer that lives is handed one in every second from 9 to 11 seconds after the stop. The run that stops it at the
     twelfth second is a test (`..._comes_back_when_its_relay_stops`). A far end that has never reported, which is a
     node before 47.9.0, is not read as silent.
+  - **Being let in.** Whoever came into a new call as the seventh or later held the Welcome within seconds and was
+    not let in until they pressed again, a minute later: found by the Server's run of eight whole servers
+    (CIRISEdge#1327). A row's leaves were checked at the door up to the first whose vouch the door had not read, the
+    door read one vouch between two passes, and a round has four passes; and when the passes ran out nothing said
+    that the room was due again. Now every leaf of a row is asked before the row waits, so a Welcome or a Commit
+    costs one pass whatever its size, and a room the door still reads for is read again at the next round. At the
+    wire, with a door that reads late: a Welcome of 7, 16 and 50 leaves is read in one round with the same number
+    of passes; a Commit that lets eight in is read in one round; a device six Commits behind catches up with no new
+    row. The run of eight servers on this commit is the measurement that is owed.
   - **Neither has run over the mesh or between devices**, and the two boxes below stay open until they have.
 
   A call of 16 or fewer is on the wire as it was. What stopped the two calls, each by its place in the code, what the
