@@ -164,6 +164,18 @@ pub struct Ports {
     /// The keeper of this node's own streams ([`super::keeper`]). `None`: this
     /// node keeps nothing, and a host that asks is refused by name.
     pub keeper: Option<Arc<dyn Keep>>,
+    /// Who brings up a link the call asks for ([`LinkAsker`]). `None`: nobody,
+    /// and the ask is counted alone.
+    pub links: Option<Arc<dyn LinkAsker>>,
+}
+
+/// The node's side of a link the call asks for beyond those it was started
+/// with.
+pub trait LinkAsker: Send + Sync {
+    /// Nobody offers this node a stream its viewer shows: a link to `peer`,
+    /// the stream's publisher, is wanted. Said again every few seconds while
+    /// that holds, so it is neither an error to lose one nor to hear many.
+    fn want(&self, peer: &PeerRef);
 }
 
 /// A link coming up or going away.
@@ -1739,6 +1751,12 @@ impl CallDriver {
                     );
                 }
                 CoreOut::NeedLink(_) => self.shared.bump("call_need_link"),
+                CoreOut::WantLink(peer) => {
+                    self.shared.bump("call_link_wanted");
+                    if let Some(links) = &self.ports.links {
+                        links.want(&peer);
+                    }
+                }
                 CoreOut::UseParts { link } => {
                     if let Some((hop, _)) = self.out_links.get_mut(&link) {
                         hop.use_parts();

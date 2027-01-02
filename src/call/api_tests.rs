@@ -136,6 +136,7 @@ fn side_keeping(name: &str, keys: FixedKeys, keeper: Option<Arc<dyn Keep>>) -> (
         keys: Arc::new(keys),
         clock: Arc::new(TokioClock::new(BASE_MS)),
         keeper,
+        links: None,
     };
     let (call, driver) = Call::join(start, ports, u64::from(seed_of(name))).unwrap();
     (
@@ -365,6 +366,7 @@ fn ports_with(
             keys: Arc::new(keys),
             clock: Arc::new(TokioClock::new(BASE_MS)),
             keeper: None,
+            links: None,
         },
         prx,
     )

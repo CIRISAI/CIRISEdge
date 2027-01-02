@@ -192,6 +192,13 @@ struct Net {
     media: BTreeMap<(usize, usize, StreamId), (u64, u64, u64)>,
     /// To whom a node sent a stream's datagrams in each second of the run.
     copies: BTreeMap<(usize, StreamId, u64), BTreeSet<usize>>,
+    /// The links the nodes asked for because nobody offered them a stream:
+    /// `(the node, the publisher)`.
+    link_wants: BTreeSet<(usize, usize)>,
+    /// Whether such a link comes up, 300 ms after it was first asked for.
+    links_on_demand: bool,
+    /// The links that are coming up: `(when, a, b)`.
+    dialling: Vec<(u64, usize, usize)>,
 }
 
 impl Net {
@@ -257,6 +264,9 @@ impl Net {
             mute: BTreeSet::new(),
             media: BTreeMap::new(),
             copies: BTreeMap::new(),
+            link_wants: BTreeSet::new(),
+            links_on_demand: false,
+            dialling: Vec::new(),
         }
     }
 
@@ -539,6 +549,19 @@ impl Net {
                         self.picture_links.insert((node, to));
                     }
                 }
+                CoreOut::WantLink(peer) => {
+                    let to = (0..self.nodes.len()).find(|i| self.nodes[*i].name == *peer.0);
+                    if let Some(to) = to {
+                        let pair = (node.min(to), node.max(to));
+                        if self.link_wants.insert((node, to))
+                            && self.links_on_demand
+                            && !self.linked.contains(&pair)
+                            && !self.dialling.iter().any(|(_, a, b)| (*a, *b) == pair)
+                        {
+                            self.dialling.push((self.now + 300, pair.0, pair.1));
+                        }
+                    }
+                }
                 // This world's hop is of the older form: it asks for nothing.
                 CoreOut::NeedLink(_)
                 | CoreOut::UseParts { .. }
@@ -639,6 +662,14 @@ impl Net {
         let end = self.now + ms;
         while self.now < end {
             self.now += 10;
+            let now = self.now;
+            let (up, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.dialling)
+                .into_iter()
+                .partition(|(at, _, _)| *at <= now);
+            self.dialling = wait;
+            for (_, a, b) in up {
+                self.connect(a, b);
+            }
             for _ in 0..4 {
                 self.deliver_due();
             }

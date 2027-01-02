@@ -560,6 +560,15 @@ impl<P: PeerRef> ParentSelector<P> {
             .is_some_and(|c| now_ms.saturating_sub(c.offer_at_ms) <= self.cfg.down_silence_ms)
     }
 
+    /// Whether anybody offers the stream now: a candidate that did offer it,
+    /// and whose last offer is within `down_silence_ms` of `now_ms`.
+    #[must_use]
+    pub fn offered_by_any(&self, now_ms: u64) -> bool {
+        self.cands.values().any(|c| {
+            c.offer.is_some() && now_ms.saturating_sub(c.offer_at_ms) <= self.cfg.down_silence_ms
+        })
+    }
+
     /// The health of candidate `p`.
     #[must_use]
     pub fn state_of(&self, p: &P) -> Option<PeerState> {

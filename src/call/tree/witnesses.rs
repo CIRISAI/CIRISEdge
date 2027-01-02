@@ -2086,3 +2086,192 @@ fn a_member_that_shows_many_streams_offers_a_few_at_a_time() {
         );
     }
 }
+
+/// P, A and V in a row, in a call of `call` members: A passes nothing on and
+/// does not show P's picture, and V, which shows it, has no link to P.
+fn unrelayed(call: usize) -> (Room, StreamId) {
+    let mut r = Room::unlinked(call, &[]);
+    for a in 0..2 {
+        r.link(a, a + 1);
+        r.event(a, TreeIn::AsksWhole(ix(a + 1)));
+        r.event(a + 1, TreeIn::AsksWhole(ix(a)));
+    }
+    let sp = r.publish(0);
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    (r, sp)
+}
+
+/// The publishers member `i` asked for a link to, in order.
+fn links_wanted(r: &Room, i: usize) -> Vec<MemberIx> {
+    r.other
+        .iter()
+        .filter_map(|(at, o)| match o {
+            TreeOut::WantLink { to } if *at == i => Some(*to),
+            _ => None,
+        })
+        .collect()
+}
+
+/// **A viewer whose neighbours pass nothing on asks for a link to the
+/// publisher.** In a call of 20, V shows P's picture and has no link to P; A,
+/// between them, does not relay. V asks A, which leaves the ask unanswered.
+/// After five seconds V asks for a link to P, and again five seconds later;
+/// once the link is up it takes the picture from P and asks no more. A, which
+/// does not show the picture, asks for no link, and neither does B, next to V
+/// and as far from P, which does not show it either.
+///
+/// Would catch: a class whose phones do not relay, where the teacher is handed
+/// the pictures of the students it has a link to and of no other (18 of 49,
+/// measured); a link asked for at once, before the asks along the links had
+/// their time; and one asked for over and over after it came up.
+#[test]
+fn a_viewer_whose_neighbours_pass_nothing_on_asks_for_a_link_to_the_publisher() {
+    // 0 = P, 1 = A, 2 = V, 3 = B.
+    let (mut r, sp) = unrelayed(20);
+    r.link(2, 3);
+    r.event(2, TreeIn::AsksWhole(ix(3)));
+    r.event(3, TreeIn::AsksWhole(ix(2)));
+    r.event(
+        3,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    run_layers(&mut r, 5_000, sp);
+    assert!(
+        asked(&r, sp).contains(&(2, 1, 0)),
+        "V asked A to take the stream first: {:?}",
+        asked(&r, sp)
+    );
+    assert_eq!(got_all(&r, 2, sp), 0, "and A passed nothing on");
+    assert_eq!(
+        links_wanted(&r, 2),
+        Vec::<MemberIx>::new(),
+        "no link is asked for in the first five seconds"
+    );
+    run_layers(&mut r, 500, sp);
+    assert_eq!(links_wanted(&r, 2), vec![ix(0)], "then one, to P");
+    run_layers(&mut r, 5_000, sp);
+    assert_eq!(
+        links_wanted(&r, 2),
+        vec![ix(0), ix(0)],
+        "and again while nobody offers the stream"
+    );
+    assert_eq!(
+        links_wanted(&r, 1),
+        Vec::<MemberIx>::new(),
+        "A does not show it"
+    );
+    assert_eq!(
+        links_wanted(&r, 3),
+        Vec::<MemberIx>::new(),
+        "B does not show it"
+    );
+
+    // The link comes up: V takes the picture from P, and asks no more.
+    r.link(2, 0);
+    r.event(2, TreeIn::AsksWhole(ix(0)));
+    r.event(0, TreeIn::AsksWhole(ix(2)));
+    run_layers(&mut r, 3_000, sp);
+    assert_eq!(r.primary(2, sp), Some(ix(0)));
+    let before = got_all(&r, 2, sp);
+    let n = run_layers(&mut r, 12_000, sp);
+    assert_eq!(got_all(&r, 2, sp), before + 2 * n, "V misses nothing");
+    assert_eq!(
+        links_wanted(&r, 2).len(),
+        2,
+        "a stream that comes asks for no link"
+    );
+}
+
+/// **In a call of one cell no link is asked for.** The same three members in
+/// a call of three: the node links to every member of such a call by its
+/// plan, so there is nothing to ask for.
+#[test]
+fn a_call_of_one_cell_asks_for_no_link() {
+    let (mut r, sp) = unrelayed(3);
+    run_layers(&mut r, 15_000, sp);
+    assert_eq!(links_wanted(&r, 2), Vec::<MemberIx>::new());
+}
+
+/// **A stream that comes over relays asks for no link.** The chain of
+/// `a_stream_nobody_near_shows_is_asked_for_along_the_links` in a call of 20:
+/// the members between P and V relay, the picture comes down to V, and
+/// nobody asks for a link in fifteen seconds.
+///
+/// Would catch: a link to the publisher asked for by every viewer of a large
+/// call, which is what the cut and the asks are there to spare the publisher.
+#[test]
+fn a_stream_that_comes_over_relays_asks_for_no_link() {
+    let (mut r, sp) = asking_chain_of(20, 4, &[1, 2]);
+    run_layers(&mut r, 15_000, sp);
+    assert_eq!(r.primary(3, sp), Some(ix(2)));
+    for i in 0..4 {
+        assert_eq!(links_wanted(&r, i), Vec::<MemberIx>::new(), "member {i}");
+    }
+}
+
+/// **A stream that a full relay offers asks for no link.** As the first
+/// witness, but V hears an offer of the stream every second from A, with no
+/// room in it. V cannot take the stream, and asks for no link: the stream is
+/// offered, the one who offers it is full, and the publisher's line is no
+/// wider for a link to it.
+///
+/// Would catch: every viewer a full relay turns away dialling the publisher,
+/// a hundred links to the one device whose line is the narrowest.
+#[test]
+fn a_stream_that_a_full_relay_offers_asks_for_no_link() {
+    let (mut r, sp) = unrelayed(20);
+    let full = CallFrameOwned::Offer(WireOffer {
+        stream: sp,
+        depth: 1,
+        flags: OFFER_FORWARDING,
+        headroom_bps: 0,
+        fwd_headroom_bps: 0,
+        upstream_latency_ms: 0,
+        estimate_age_ms: 0,
+        ancestors: Vec::new(),
+    });
+    for _ in 0..15 {
+        r.event(
+            2,
+            TreeIn::Frame {
+                from: ix(1),
+                frame: full.as_frame(),
+            },
+        );
+        run_layers(&mut r, 1_000, sp);
+    }
+    assert_eq!(r.primary(2, sp), None, "V was not admitted");
+    assert_eq!(links_wanted(&r, 2), Vec::<MemberIx>::new());
+}
+
+/// **A stream that ended is neither asked for nor linked for.** V asks A for
+/// P's picture every second. P's stream ends; from then on V asks nobody to
+/// take it and asks for no link on its account.
+///
+/// Would catch: every member of a large call asking its neighbours, once a
+/// second and for the rest of the call, for the stream of each member that
+/// has left.
+#[test]
+fn a_stream_that_ended_is_not_asked_for() {
+    let (mut r, sp) = unrelayed(20);
+    run_layers(&mut r, 3_000, sp);
+    let asks = r.wants.len();
+    assert!(asks >= 2, "V asked while the stream ran: {asks}");
+    r.event(2, TreeIn::Ended { stream: sp });
+    r.run(12_000, &[]);
+    assert_eq!(
+        r.wants.len(),
+        asks,
+        "nobody is asked for a stream that is over"
+    );
+    assert_eq!(links_wanted(&r, 2), Vec::<MemberIx>::new());
+}

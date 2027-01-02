@@ -431,6 +431,13 @@ fn a_class_of_fifty_the_teacher_shows_every_student() {
             }
         }
     }
+    // Where the devices relay, the asks along the links find every stream:
+    // nobody asks for a link beyond the call's plan.
+    assert!(
+        n.link_wants.is_empty(),
+        "links asked for (node, publisher): {:?}",
+        n.link_wants
+    );
     // What it cost, for the record.
     let into_teacher: u64 = streams.iter().map(|s| taken(&n, TEACHER, *s).0).sum();
     // The students' pictures a student passes on toward the teacher, and the
@@ -562,6 +569,122 @@ fn one_phones_stream_reaches_a_hundred_viewers_over_one_copy() {
         said(&n, PHONE),
     );
     assert!(deepest <= 5, "a viewer is {deepest} deep");
+    // And no viewer asks for a link to the phone: a hundred links would cost
+    // the narrowest line of the call more than the stream does.
+    assert!(
+        n.link_wants.is_empty(),
+        "links asked for (node, publisher): {:?}",
+        n.link_wants
+    );
+}
+
+/// **A class of 50 whose devices pass nothing on.** The class above, but no
+/// device relays: each sends its own picture and no other's. No ask finds a
+/// way there, because nobody takes a stream for a neighbour, and the teacher
+/// would be handed the pictures of the students it has a link to and of no
+/// other (18 of 49, measured). After five seconds a member that shows a
+/// stream nobody offers asks for a link to the stream's publisher: the
+/// teacher to each student it has no link to, and each of those to the
+/// teacher. With these links the teacher shows all 49 and all 49 show the
+/// teacher. No student asks for a link to another student, whose picture it
+/// does not show.
+///
+/// Would catch: a class that holds only while every device relays.
+#[test]
+#[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
+fn a_class_of_fifty_whose_devices_pass_nothing_on_shows_the_teacher_every_student() {
+    const N: usize = 50;
+    const TEACHER: usize = 0;
+    let mut n = cut_call(N, &[false; N]);
+    n.links_on_demand = true;
+    for i in 0..N {
+        n.nodes[i].view = Some(if i == TEACHER {
+            View {
+                shown: None,
+                cap: Some(LayerPolicy::BLINKING_DOT),
+            }
+        } else {
+            View {
+                shown: Some(BTreeSet::from([name_of(TEACHER)])),
+                cap: None,
+            }
+        });
+    }
+    let of_teacher = |n: &Net| {
+        n.linked
+            .iter()
+            .filter(|(a, b)| *a == TEACHER || *b == TEACHER)
+            .count()
+    };
+    n.run(300);
+    let planned = of_teacher(&n);
+    let streams: Vec<StreamId> = (0..N).map(|i| publish_video(&mut n, i)).collect();
+    let began = n.now;
+    n.run(3_000);
+    assert!(
+        n.link_wants.is_empty(),
+        "a link was asked for within three seconds: {:?}",
+        n.link_wants
+    );
+    for t in 0..170u32 {
+        for (i, s) in streams.iter().enumerate() {
+            layered(&mut n, i, *s, t, 200, 600);
+        }
+        n.run(70);
+    }
+    n.run(500);
+
+    let missing: Vec<usize> = (1..N)
+        .filter(|i| shown(&n, TEACHER, *i, 3_000).len() < 15)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the teacher does not show {} of 49: {missing:?}\n{}",
+        missing.len(),
+        counted(&n)
+    );
+    for i in 1..N {
+        let got = shown(&n, i, TEACHER, 3_000);
+        assert!(
+            got.len() >= 30,
+            "student {i} shows {} of the teacher",
+            got.len()
+        );
+        assert!(
+            got.iter().any(|f| f.layer == LARGE),
+            "student {i}: the small picture only"
+        );
+    }
+    // The links asked for are between the teacher and a student, and the
+    // teacher ends with a link to every student.
+    let between: Vec<&(usize, usize)> = n
+        .link_wants
+        .iter()
+        .filter(|(a, b)| *a != TEACHER && *b != TEACHER)
+        .collect();
+    assert!(
+        between.is_empty(),
+        "a student asked for a link to another student: {between:?}"
+    );
+    assert_eq!(of_teacher(&n), N - 1, "the teacher's links");
+    // When the last student's picture first reached the teacher.
+    let last = (1..N)
+        .filter_map(|i| {
+            let who = name_of(i);
+            n.nodes[TEACHER]
+                .frames
+                .iter()
+                .find(|f| f.publisher.0.as_ref() == who)
+                .map(|f| f.source_ms)
+        })
+        .max()
+        .unwrap_or(0);
+    println!(
+        "class of {N}, nobody relays: the teacher had {planned} links by the plan and asked for {} more; \
+         the last student's first picture at the teacher was sent {} ms after the streams were published",
+        N - 1 - planned,
+        last.saturating_sub(began),
+    );
 }
 
 /// A call of 50 starts, every member is told of every stream, and no table is

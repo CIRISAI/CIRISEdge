@@ -190,11 +190,14 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_link_closed` | `src/call/api.rs` |
 | `call_link_event_refused` | `src/mesh/wire/call.rs` |
 | `call_link_not_on_roster` | `src/mesh/wire/call.rs` |
+| `call_link_on_demand` | `src/mesh/wire/call.rs` |
 | `call_link_shaped` | `src/mesh/wire/call.rs` |
 | `call_link_too_small` | `src/call/api.rs` |
 | `call_link_unknown` | `src/call/api.rs` |
 | `call_link_unknown_member` | `src/call/api.rs` |
+| `call_link_wanted` | `src/call/api.rs` |
 | `call_links_full` | `src/call/api.rs` |
+| `call_links_on_demand_full` | `src/mesh/wire/call.rs` |
 | `call_looks_full` | `src/call/core.rs` |
 | `call_media_closed` | `src/call/port.rs` |
 | `call_media_congested` | `src/call/port.rs` |
@@ -1294,4 +1297,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1285 tokens.
+1288 tokens.

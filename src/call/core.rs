@@ -1014,6 +1014,11 @@ pub enum CoreOut {
     },
     /// A link to this member is wanted and there is none.
     NeedLink(PeerRef),
+    /// Nobody offers this node a stream its viewer shows: the node is asked
+    /// for a link to the stream's publisher, and again while that holds
+    /// (`tree::room::LINK_AFTER_MS`). Only in a call larger than one cell: in
+    /// a smaller one the node links to every member anyway.
+    WantLink(PeerRef),
     /// The far end of `link` takes divided media: send it no other from now on.
     UseParts {
         /// The link.
@@ -2102,6 +2107,13 @@ impl CallCore {
                     }
                     for m in to {
                         self.pace_to(m, &bytes, class, deadline_ms, of, out);
+                    }
+                }
+                TreeOut::WantLink { to } => {
+                    if !self.links.contains_key(&to) {
+                        if let Some(m) = self.members.get(to as usize) {
+                            out.push(CoreOut::WantLink(m.peer.clone()));
+                        }
                     }
                 }
                 TreeOut::Subscribed { .. } => refresh = true,
@@ -3445,6 +3457,14 @@ impl CallCore {
         }
         self.refresh_routes();
         if let Some(end) = bound.end {
+            // Nobody is asked to take a stream that is over.
+            self.feed_tree(
+                now_ms,
+                TreeIn::Ended {
+                    stream: bound.stream,
+                },
+                out,
+            );
             self.recv.note_end(bound.stream, now_ms, false);
             out.push(CoreOut::Event(CallEvent::TrackEnded {
                 stream: bound.stream,

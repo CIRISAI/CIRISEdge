@@ -137,8 +137,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::call::api::{
-    Call, CallControlOut, CallDriver, CallError, Clock as CallClock, ControlSendError, LinkEvent,
-    MemberAsker, MemberReply, Ports, SharedMediaOut, SharedPictureOut,
+    Call, CallControlOut, CallDriver, CallError, Clock as CallClock, ControlSendError, LinkAsker,
+    LinkEvent, MemberAsker, MemberReply, Ports, SharedMediaOut, SharedPictureOut,
 };
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
 use crate::call::core::{
@@ -157,7 +157,7 @@ use crate::call::port::{
     HopCounter, Lane as CallLane, LinkId as CallLinkId, MediaOut, MediaSendError as CallMediaError,
     Offered, PaceIntake, PaceUnit,
 };
-use crate::call::recv::LinkRx;
+use crate::call::recv::{LinkRx, MAX_LINKS};
 use crate::call::send::MediaFrame;
 use crate::call::types::{CallId, Class as CallClass, LayerPolicy, ReceivedFrame};
 use crate::call::types::{MemberIx, RoomRef, StreamId};
@@ -249,6 +249,13 @@ pub mod token {
     pub const NO_KEY_PACKAGE: &str = "call_peer_has_no_key_package";
     /// A linked member is in another call: no leg.
     pub const LEG_OTHER_CALL: &str = "call_leg_other_call";
+    /// Nobody offered this node a stream its viewer shows, and the runtime
+    /// was asked for a link to the stream's publisher, beyond the links of the
+    /// call's plan.
+    pub const LINK_ON_DEMAND: &str = "call_link_on_demand";
+    /// Such a link was not asked for: the node wants as many links as a call
+    /// holds already.
+    pub const LINKS_ON_DEMAND_FULL: &str = "call_links_on_demand_full";
     /// A call function with no call running.
     pub const NO_CALL: &str = "call_no_call";
     /// This node is not on the roster, or the store says it is not a member.
@@ -1038,6 +1045,9 @@ struct Shared {
     moved: Notify,
     refusal: Mutex<Option<&'static str>>,
     wanted: Mutex<std::collections::HashSet<PeerRef>>,
+    /// Of `wanted`, the links the running call asked for beyond its plan
+    /// ([`Shared::want_on_demand`]). Locked inside `wanted`, never around it.
+    on_demand: Mutex<HashSet<PeerRef>>,
     state: Mutex<State>,
     pacer: Arc<Mutex<Option<PacerHandle>>>,
     control: Arc<Mutex<HashMap<CallLinkId, mpsc::Sender<Frame>>>>,
@@ -1083,6 +1093,58 @@ impl Shared {
     fn roster_moved(&self) {
         self.roster_moved.send_modify(|n| *n = n.wrapping_add(1));
     }
+
+    /// The running call asks for a media link to `peer` beyond its plan:
+    /// nobody offers this node a stream its viewer shows, so it is taken from
+    /// its publisher ([`LinkAsker`]). That is the case where the members
+    /// between them are devices that pass nothing on.
+    ///
+    /// The link is kept until the call ends or `peer` attends no longer: a
+    /// stream taken over it would stop with it, and be asked for again. No
+    /// more links are wanted than a call holds ([`MAX_LINKS`]); past that the
+    /// ask is refused by name, and said again by the call while it holds.
+    fn want_on_demand(&self, peer: &PeerRef) {
+        let Some(ml) = lock(&self.media_links).clone() else {
+            return;
+        };
+        let room = {
+            let g = lock(&self.state);
+            let Some(a) = g.active.as_ref() else {
+                return;
+            };
+            if !a.attendees.contains(peer) || a.gate.other_call.contains(peer) {
+                return;
+            }
+            a.room.clone()
+        };
+        let mut have = lock(&self.wanted);
+        if have.contains(peer) {
+            return;
+        }
+        if have.len() >= MAX_LINKS {
+            drop(have);
+            self.refuse(token::LINKS_ON_DEMAND_FULL);
+            return;
+        }
+        have.insert(peer.clone());
+        lock(&self.on_demand).insert(peer.clone());
+        ml.want(peer, &room);
+        drop(have);
+        self.bump(token::LINK_ON_DEMAND);
+    }
+}
+
+/// The call's ask for a link beyond its plan, handed to the runtime's media
+/// links ([`Shared::want_on_demand`]). It holds the wire weakly: the call's
+/// driver holds this, and the wire holds the call.
+struct OnDemandLinks(std::sync::Weak<Shared>);
+
+impl LinkAsker for OnDemandLinks {
+    fn want(&self, peer: &PeerRef) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.want_on_demand(peer);
+        }
+    }
 }
 
 /// The node's call, connected to the runtime. Cheap to clone.
@@ -1105,6 +1167,7 @@ impl CallWire {
                 moved: Notify::new(),
                 refusal: Mutex::new(None),
                 wanted: Mutex::new(std::collections::HashSet::new()),
+                on_demand: Mutex::new(HashSet::new()),
                 state: Mutex::new(State::default()),
                 pacer: Arc::new(Mutex::new(None)),
                 control: Arc::new(Mutex::new(HashMap::new())),
@@ -1150,6 +1213,13 @@ impl CallWire {
         want.retain(|p| !skip.contains(p));
         let gone: Vec<PeerRef> = {
             let mut have = lock(&self.shared.wanted);
+            // The links the call asked for beyond its plan stay while their
+            // ends attend, and go with the call.
+            {
+                let mut extra = lock(&self.shared.on_demand);
+                extra.retain(|p| attendees.contains(p) && !skip.contains(p));
+                want.extend(extra.iter().cloned());
+            }
             let gone = have.difference(&want).cloned().collect();
             have.clone_from(&want);
             gone
@@ -1534,6 +1604,7 @@ impl CallWire {
             keys: Arc::new(GroupKeys(gate.view.clone())),
             clock: Arc::clone(&cfg.clock),
             keeper: self.keeper(),
+            links: Some(Arc::new(OnDemandLinks(Arc::downgrade(&self.shared)))),
         };
         let (call, driver) = Call::join(start, ports, seed).map_err(CallWireError::Core)?;
         // Before the host can ask for anything: the call knows what the room

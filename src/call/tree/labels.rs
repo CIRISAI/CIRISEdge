@@ -87,6 +87,9 @@ pub const ALM_WANT_LEFT: &str = "alm_want_left";
 pub const ALM_WANT_SENT: &str = "alm_want_sent";
 /// Count: a neighbour's ask to take a stream was taken up, or said again.
 pub const ALM_WANT_TAKEN: &str = "alm_want_taken";
+/// Count: no neighbour offered a stream this node's viewer shows, and it asked
+/// for a link to the stream's publisher.
+pub const ALM_LINK_WANTED: &str = "alm_link_wanted";
 
 /// G8 — this node's uplink stalled: its legs' Channels held messages
 /// unproved past `UPLINK_STALL_MS` on two legs or more. Counted on the rise.

@@ -145,6 +145,17 @@ pub(super) const WANT_AFTER_MS: u64 = 500;
 pub(super) const WANT_EVERY_MS: u64 = 1_000;
 /// How long a neighbour's ask holds here: three of its asks may be lost.
 pub(super) const WANT_HOLDS_MS: u64 = 3 * WANT_EVERY_MS + 500;
+/// In a call larger than one cell: how long a stream that this node's viewer
+/// shows may go without any neighbour offering it before the node asks for a
+/// link to the stream's publisher ([`TreeOut::WantLink`]). By then the
+/// neighbours toward the publisher have been asked five times; where they
+/// relay, the stream came long before (within 2.5 s at 101 members). They do
+/// not where they are devices that pass nothing on, and then no ask finds a
+/// way: the stream is taken from its publisher, as in a call of one cell.
+pub(super) const LINK_AFTER_MS: u64 = 5_000;
+/// How often it says so again while the stream is still offered by nobody: the
+/// word may be lost on the way to the node, and a link may fail to come up.
+pub(super) const LINK_EVERY_MS: u64 = 5_000;
 /// Members remembered as having sent a stream's binding.
 const VIA_MAX: usize = 8;
 /// In a call larger than one cell: the streams this node passes on that it
@@ -525,6 +536,14 @@ pub(super) struct AlmState {
     via: BTreeMap<StreamId, Vec<MemberIx>>,
     /// The streams this node needs and has no parent for.
     asking: BTreeMap<StreamId, Asking>,
+    /// The streams this node's own viewer shows that nobody offers it: since
+    /// when, and when a link to the publisher was last asked for (0: never).
+    unoffered: BTreeMap<StreamId, (u64, u64)>,
+    /// The publishers a link is asked for, since the caller last read them.
+    links_out: Vec<MemberIx>,
+    /// The streams that ended on their publisher's word. Nobody is asked to
+    /// take one, and no link is asked for on its account.
+    ended: BTreeSet<StreamId>,
     /// Since when the link to each neighbour is up.
     linked_at: BTreeMap<MemberIx, u64>,
     /// For a member of the call, the neighbours by the call's cut that lie
@@ -857,6 +876,9 @@ impl AlmState {
             wanted_by: BTreeMap::new(),
             via: BTreeMap::new(),
             asking: BTreeMap::new(),
+            unoffered: BTreeMap::new(),
+            links_out: Vec::new(),
+            ended: BTreeSet::new(),
             linked_at: BTreeMap::new(),
             toward: BTreeMap::new(),
             wants_out: Vec::new(),
@@ -1482,6 +1504,54 @@ impl AlmState {
         std::mem::take(&mut self.wants_out)
     }
 
+    /// The publishers a link was asked for since the last call.
+    pub(super) fn take_link_wants(&mut self) -> Vec<MemberIx> {
+        std::mem::take(&mut self.links_out)
+    }
+
+    /// `stream` ended on its publisher's word. Only a stream the tree knows
+    /// is kept, so the set is no larger than the tree's own tables.
+    pub(super) fn note_ended(&mut self, stream: StreamId) {
+        if self.sels.contains_key(&stream) || self.bound_publisher.contains_key(&stream) {
+            self.ended.insert(stream);
+        }
+        self.asking.remove(&stream);
+        self.unoffered.remove(&stream);
+    }
+
+    /// A stream this node's own viewer shows, in a call larger than one cell,
+    /// that nobody has offered for [`LINK_AFTER_MS`]: the node asks for a link
+    /// to its publisher, and again every [`LINK_EVERY_MS`] while that holds.
+    ///
+    /// Not for a stream this node takes only for others (the one who shows it
+    /// asks), not while anybody offers it (an offer without room is a full
+    /// relay, and the publisher's line is no wider for a link to it), not for
+    /// a stream that ended, and not where the publisher is a neighbour or no
+    /// longer a member.
+    fn want_link_for(&mut self, s: StreamId, now: u64, primary: Option<MemberIx>) {
+        let publisher = self.publisher_of.get(&s).copied();
+        let unoffered = many_cells(self.members.len())
+            && primary.is_none()
+            && !self.declined.contains(&s)
+            && !self.ended.contains(&s)
+            && publisher.is_some_and(|p| !self.peers.contains(&p) && self.members.contains(&p))
+            && !self.sels.get(&s).is_some_and(|sel| sel.offered_by_any(now));
+        let Some(p) = publisher.filter(|_| unoffered) else {
+            self.unoffered.remove(&s);
+            return;
+        };
+        let (since, told) = *self.unoffered.entry(s).or_insert((now, 0));
+        if now.saturating_sub(since) >= LINK_AFTER_MS
+            && (told == 0 || now.saturating_sub(told) >= LINK_EVERY_MS)
+        {
+            self.unoffered.insert(s, (since, now.max(1)));
+            if !self.links_out.contains(&p) {
+                self.links_out.push(p);
+            }
+            self.label(super::labels::ALM_LINK_WANTED);
+        }
+    }
+
     /// 45.3 (R31 SelfStamp) — whether this node is withholding any of its
     /// own media now: its uplink stalled, a drain on, or row STALE dropping.
     pub(super) fn withholding_media(&self) -> bool {
@@ -1682,6 +1752,9 @@ impl AlmState {
             wanted_by,
             via,
             asking,
+            unoffered: _,
+            links_out,
+            ended: _,
             linked_at,
             toward,
             wants_out,
@@ -1770,6 +1843,7 @@ impl AlmState {
             a.to = a.to.as_ref().and_then(&to);
         }
         wants_out.retain_mut(|(m, _, _)| to(m).map(|n| *m = n).is_some());
+        links_out.retain_mut(|m| to(m).map(|n| *m = n).is_some());
         for (_, p) in parent_moves {
             *p = p.as_ref().and_then(to);
         }
@@ -3209,7 +3283,8 @@ impl AlmState {
             self.ensure_relay(s);
             // A stream that is needed here and that nobody offers: a
             // neighbour toward its publisher is asked to take it.
-            if wanted && primary.is_none() && !asked {
+            self.want_link_for(s, now, primary);
+            if wanted && primary.is_none() && !asked && !self.ended.contains(&s) {
                 let a = self.asking.entry(s).or_insert(Asking {
                     since: now,
                     last: 0,
@@ -4043,6 +4118,12 @@ pub enum TreeIn<'a> {
         /// The member that sent the binding.
         from: MemberIx,
     },
+    /// `stream` ended on its publisher's word: nobody is asked to take it
+    /// from now on.
+    Ended {
+        /// The stream.
+        stream: StreamId,
+    },
     /// This node's viewer takes `stream` or not. A stream it does not take
     /// is still carried for those who take it from here, and left when
     /// nobody does.
@@ -4123,6 +4204,12 @@ pub enum TreeOut {
         stream: StreamId,
         /// How many members the ask has passed.
         hops: u8,
+    },
+    /// Nobody offers a stream this node's viewer shows: ask the node for a
+    /// link to `to`, the stream's publisher ([`LINK_AFTER_MS`]).
+    WantLink {
+        /// The publisher.
+        to: MemberIx,
     },
     /// Something for the host.
     Event(TreeEvent),
@@ -4323,6 +4410,7 @@ impl RoomTree {
             TreeIn::Via { stream, from } => self.st.note_via(stream, from),
             TreeIn::Toward(t) => self.st.set_toward(t),
             TreeIn::Shown { stream, on } => self.st.set_declined(stream, !on),
+            TreeIn::Ended { stream } => self.st.note_ended(stream),
             TreeIn::OwnStamp(f) => self.st.set_own_stamp(f),
             TreeIn::SendFailed { to, stream, frame } => {
                 if matches!(frame, CallFrameOwned::Admit(..)) {
@@ -4382,6 +4470,12 @@ impl RoomTree {
                 .take_wants()
                 .into_iter()
                 .map(|(to, stream, hops)| TreeOut::Want { to, stream, hops }),
+        );
+        out.extend(
+            self.st
+                .take_link_wants()
+                .into_iter()
+                .map(|to| TreeOut::WantLink { to }),
         );
         out.extend(
             self.st

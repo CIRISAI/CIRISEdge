@@ -1044,6 +1044,89 @@ async fn a_call_of_fifty_asks_for_the_links_of_its_cut() {
     assert_eq!(wants(&asked, "release"), names(&gone));
 }
 
+/// **A link the call asks for beyond its plan.** In a call of 50 the call says
+/// that nobody offers it a stream its viewer shows, and asks for a link to the
+/// publisher, a member the plan gives this node no link to. The runtime is
+/// asked for that link once, however often the call says it. The link is kept
+/// when the attendees change and its end still attends, and given back when
+/// its end attends no longer. A link to somebody who does not attend is not
+/// asked for, nor one the plan has already. In a call of 100 the node asks
+/// for no more links than a call holds, and counts the rest by name.
+///
+/// Would catch: a link asked for by the call and given back by the next change
+/// of attendees, which recomputes the plan; and a viewer of a large call that
+/// ends up dialling every member.
+#[tokio::test(start_paused = true)]
+async fn a_link_asked_for_beyond_the_plan_is_kept_while_its_end_attends() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let asked: Arc<Asked> = Arc::default();
+    let wire = &w.nodes[0].wire;
+    wire.set_media_links(asked.clone());
+    assert_eq!(wire.join(w.spec(0)).await.unwrap(), JoinOutcome::Started);
+    let name = |i: usize| PeerRef::new(format!("node-{i:03}").as_str());
+    let me = PeerRef::new("alice");
+    let fifty: Vec<PeerRef> = (0..49).map(name).chain([me.clone()]).collect();
+    wire.set_call_attendees(fifty.clone()).unwrap();
+    let plan = planned_links(&me, &fifty);
+    let beyond: Vec<PeerRef> = fifty
+        .iter()
+        .filter(|p| **p != me && !plan.contains(*p))
+        .cloned()
+        .collect();
+    assert!(beyond.len() >= 19, "alice has no link to {}", beyond.len());
+    let far = beyond[0].clone();
+    let count = |a: &Asked, what: &str, who: &PeerRef| {
+        lock(&a.0)
+            .iter()
+            .filter(|(w, p)| *w == what && **p == *who.0)
+            .count()
+    };
+    let on_demand = |t: &str| wire.counts().get(t).copied().unwrap_or(0);
+
+    lock(&asked.0).clear();
+    let links = OnDemandLinks(Arc::downgrade(&wire.shared));
+    links.want(&far);
+    links.want(&far);
+    links.want(&PeerRef::new("stranger"));
+    links.want(plan.iter().next().unwrap());
+    assert_eq!(
+        *lock(&asked.0),
+        vec![("want", far.0.to_string())],
+        "asked of the runtime once, and for that link alone"
+    );
+    assert_eq!(on_demand(token::LINK_ON_DEMAND), 1);
+
+    // Another member goes: the plan is cut again, and the link stays.
+    lock(&asked.0).clear();
+    let gone = beyond[1].clone();
+    let fewer: Vec<PeerRef> = fifty.iter().filter(|p| **p != gone).cloned().collect();
+    wire.set_call_attendees(fewer.clone()).unwrap();
+    assert_eq!(count(&asked, "release", &far), 0, "its end still attends");
+    assert!(lock(&wire.shared.wanted).contains(&far));
+    // Its end goes: the link is given back, and is not asked for again.
+    lock(&asked.0).clear();
+    let without: Vec<PeerRef> = fewer.iter().filter(|p| **p != far).cloned().collect();
+    wire.set_call_attendees(without).unwrap();
+    assert_eq!(count(&asked, "release", &far), 1);
+    assert!(lock(&wire.shared.on_demand).is_empty());
+    links.want(&far);
+    assert_eq!(count(&asked, "want", &far), 0, "it attends no longer");
+
+    // A call of 100: no more links are wanted than a call holds.
+    let hundred: Vec<PeerRef> = (0..99).map(name).chain([me.clone()]).collect();
+    wire.set_call_attendees(hundred.clone()).unwrap();
+    for p in &hundred {
+        if *p != me {
+            links.want(p);
+        }
+    }
+    assert_eq!(
+        lock(&wire.shared.wanted).len(),
+        crate::call::recv::MAX_LINKS
+    );
+    assert!(on_demand(token::LINKS_ON_DEMAND_FULL) > 0);
+}
+
 /// `n` names for a large call, each with a key of its own: [`seed_of`] gives a
 /// name one of 128 keys, and two members of one key are one member to every
 /// check of a signature.
@@ -1114,47 +1197,74 @@ fn refused(w: &World) -> BTreeMap<&'static str, u64> {
     all
 }
 
-/// **A class of 50 over the nodes' own wire: the teacher shows every student,
-/// and every student the teacher.** The same call as
-/// `call::core::tests::big::a_class_of_fifty_the_teacher_shows_every_student`,
-/// with what that run leaves out: each member is a whole call of a node, with
-/// its keys, its group, its sender and its pacer; each link is keyed by the
-/// real handshake and sealed; a picture is cut into chunks, signed, sealed for
-/// the hop, opened and put together again. The links are those of the call's
-/// cut, 16 to 21 a member, so most students have no link to the teacher.
-///
-/// Every student sends a small picture five times a second and shows the
-/// teacher alone; the teacher sends a whole picture and shows every student
-/// small. After the call has settled, in five seconds the teacher's host is
-/// handed every picture of every student, every student's host every picture
-/// of the teacher, whole, and no student's host a picture of another student.
-///
-/// Would catch, beside what the run of the cores catches: a bound of the
-/// node's wire sized for 16 members (a link's queue of control messages, the
-/// frames a host has not read); a binding or an ask lost on a full queue and
-/// not said again; and a relay that cannot seal 49 streams for a hop.
-#[tokio::test(start_paused = true)]
-#[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
-async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() {
-    const N: usize = 50;
-    const TEACHER: usize = 0;
-    let (w, links) = large_world(N).await;
-    w.join_all().await;
+/// What the calls of a large world asked of the runtime's media links: the
+/// node and the peer of each link wanted.
+type Dials = Arc<Mutex<Vec<(usize, String)>>>;
+
+/// One node's media links in a large world. What its call asks for is written
+/// down, and the run brings up the links that are not there yet.
+struct Dialled(usize, Dials);
+impl MediaLinks for Dialled {
+    fn want(&self, peer: &PeerRef, _room: &RoomRef) {
+        lock(&self.1).push((self.0, peer.0.to_string()));
+    }
+    fn release(&self, _peer: &PeerRef) {}
+}
+
+/// What a run of a class found in the five seconds it counted.
+struct Class {
+    /// Pictures each member sent.
+    sent: u64,
+    /// The students the teacher's host is short of, with what it was handed.
+    short: Vec<(usize, u64)>,
+    /// The students whose host is short of the teacher: small, whole.
+    blind: Vec<(usize, u64, u64)>,
+    /// Pictures of other students the students' hosts were handed.
+    unasked: u64,
+    /// Words of a host that were refused.
+    failed: usize,
+    /// The links that came up because a call asked for them: the node that
+    /// asked, and the peer.
+    dialled: Vec<(usize, usize)>,
+}
+
+/// The teacher of a class is its first member.
+const TEACHER: usize = 0;
+
+/// A class with whole call nodes: the nodes of `w`, linked and not yet in the
+/// call. Every student sends a small picture five times a second and shows
+/// the teacher alone; the teacher sends a whole picture and shows every
+/// student small. After twenty seconds, five are counted. A link that a call
+/// asks the runtime for comes up. `relay`: whether the devices pass on a
+/// stream that is not their own.
+async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
+    let n = w.nodes.len();
     let names: Vec<PeerRef> = w.nodes.iter().map(|n| PeerRef::new(n.name)).collect();
+    let dials: Dials = Arc::default();
+    for (i, node) in w.nodes.iter().enumerate() {
+        node.wire
+            .set_media_links(Arc::new(Dialled(i, Arc::clone(&dials))));
+    }
+    w.join_all().await;
+    if !relay {
+        for node in &w.nodes {
+            node.wire.set_call_relay(false).unwrap();
+        }
+    }
 
     // Each node's host: it counts the frames it is handed, and says what it
     // shows of each stream as the stream is bound.
     let handed: Handed = Arc::default();
     let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for (i, n) in w.nodes.iter().enumerate() {
-        let (wire, handed) = (n.wire.clone(), Arc::clone(&handed));
+    for (i, node) in w.nodes.iter().enumerate() {
+        let (wire, handed) = (node.wire.clone(), Arc::clone(&handed));
         tokio::spawn(async move {
             while let Some(f) = wire.next_call_frame().await {
                 let cell = (f.layer.spatial, f.layer.temporal, f.layer.quality);
                 *lock(&handed).entry((i, f.stream, cell)).or_insert(0) += 1;
             }
         });
-        let (wire, failed) = (n.wire.clone(), Arc::clone(&failed));
+        let (wire, failed) = (node.wire.clone(), Arc::clone(&failed));
         let teacher = names[TEACHER].clone();
         tokio::spawn(async move {
             while let Some(e) = wire.next_call_event().await {
@@ -1183,8 +1293,8 @@ async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() 
     }
 
     let mut streams = Vec::new();
-    for n in &w.nodes {
-        let s = n
+    for node in &w.nodes {
+        let s = node
             .wire
             .publish_track(
                 CodecMap::new([CodecToken::Av1]).unwrap(),
@@ -1195,45 +1305,57 @@ async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() 
             .unwrap();
         streams.push(s);
     }
-    // Five pictures a second from everybody for `ms`: 200 bytes small, and
-    // from the teacher 600 more.
-    let pictures = |ms: u64| {
-        let (w, streams) = (&w, &streams);
-        async move {
-            let mut sent = 0u64;
-            for _ in 0..ms / 200 {
-                for (i, n) in w.nodes.iter().enumerate() {
-                    let push = |layer: Layer, len: usize| {
-                        n.wire
-                            .push_media(
-                                streams[i],
-                                MediaFrame {
-                                    codec: CodecClass::Svc,
-                                    layer,
-                                    bytes: vec![0xAB; len],
-                                    capture_ms: n.clock.now_ms(),
-                                },
-                            )
-                            .unwrap();
-                    };
-                    push(Layer::BASE, 200);
-                    if i == TEACHER {
-                        push(UPPER, 600);
-                    }
-                }
-                sent += 1;
-                tokio::time::sleep(Duration::from_millis(200)).await;
+    // A picture from everybody: 200 bytes small, and from the teacher 600 more.
+    let round = |w: &World| {
+        for (i, node) in w.nodes.iter().enumerate() {
+            let push = |layer: Layer, len: usize| {
+                node.wire
+                    .push_media(
+                        streams[i],
+                        MediaFrame {
+                            codec: CodecClass::Svc,
+                            layer,
+                            bytes: vec![0xAB; len],
+                            capture_ms: node.clock.now_ms(),
+                        },
+                    )
+                    .unwrap();
+            };
+            push(Layer::BASE, 200);
+            if i == TEACHER {
+                push(UPPER, 600);
             }
-            sent
         }
     };
-    let quiet = || tokio::time::sleep(Duration::from_secs(1));
+    // Five pictures a second for `rounds` of them, and the links the calls
+    // asked for meanwhile come up.
+    let mut dialled = Vec::new();
+    let mut pictures = |w: &mut World, rounds: u64| {
+        let (round, dials, dialled) = (&round, &dials, &mut dialled);
+        async move {
+            for _ in 0..rounds {
+                round(w);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let asked: Vec<(usize, String)> = std::mem::take(&mut *lock(dials));
+                for (a, name) in asked {
+                    let Some(b) = w.nodes.iter().position(|x| x.name == name) else {
+                        continue;
+                    };
+                    if a != b && !w.ends.contains_key(&(a, b)) {
+                        w.connect(a.min(b), a.max(b)).await;
+                        dialled.push((a, b));
+                    }
+                }
+            }
+        }
+    };
 
-    pictures(20_000).await;
-    quiet().await;
+    pictures(w, 100).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let before = lock(&handed).clone();
-    let sent = pictures(5_000).await;
-    quiet().await;
+    let sent = 25;
+    pictures(w, sent).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let after = lock(&handed).clone();
     let got = |node: usize, stream: usize, layer: Layer| {
         let k = (
@@ -1243,46 +1365,139 @@ async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() 
         );
         after.get(&k).copied().unwrap_or(0) - before.get(&k).copied().unwrap_or(0)
     };
+    let students = || (0..n).filter(|i| *i != TEACHER);
+    Class {
+        sent,
+        short: students()
+            .map(|s| (s, got(TEACHER, s, Layer::BASE)))
+            .filter(|(_, c)| *c != sent)
+            .collect(),
+        blind: students()
+            .map(|s| (s, got(s, TEACHER, Layer::BASE), got(s, TEACHER, UPPER)))
+            .filter(|(_, b, u)| *b != sent || *u != sent)
+            .collect(),
+        unasked: students()
+            .flat_map(|s| students().filter(move |t| *t != s).map(move |t| (s, t)))
+            .map(|(s, t)| got(s, t, Layer::BASE))
+            .sum(),
+        failed: failed.load(Ordering::Relaxed),
+        dialled,
+    }
+}
 
-    let students = || (0..N).filter(|i| *i != TEACHER);
-    let short: Vec<(usize, u64)> = students()
-        .map(|s| (s, got(TEACHER, s, Layer::BASE)))
-        .filter(|(_, c)| *c != sent)
-        .collect();
-    let blind: Vec<(usize, u64, u64)> = students()
-        .map(|s| (s, got(s, TEACHER, Layer::BASE), got(s, TEACHER, UPPER)))
-        .filter(|(_, b, u)| *b != sent || *u != sent)
-        .collect();
-    let unasked: u64 = students()
-        .flat_map(|s| students().filter(move |t| *t != s).map(move |t| (s, t)))
-        .map(|(s, t)| got(s, t, Layer::BASE))
-        .sum();
-    println!(
-        "class of {N} over the wire: {links} links; {sent} pictures each in 5 s; the teacher is short of {} \
-         students; {} students are short of the teacher; refusals counted: {:?}",
-        short.len(),
-        blind.len(),
-        refused(&w),
+/// What every run of a class has to show: the teacher's host is handed every
+/// picture of every student, every student's host every picture of the
+/// teacher, whole, no student's host a picture of another student, and no
+/// word of a host is refused.
+fn assert_class(c: &Class, w: &World) {
+    let sent = c.sent;
+    assert!(
+        c.short.is_empty(),
+        "of {sent} pictures the teacher was handed (student, pictures): {:?}\n{:?}",
+        c.short,
+        refused(w)
     );
     assert!(
-        short.is_empty(),
-        "of {sent} pictures the teacher was handed (student, pictures): {short:?}\n{:?}",
-        refused(&w)
-    );
-    assert!(
-        blind.is_empty(),
-        "of {sent} pictures of the teacher (student, small, whole): {blind:?}\n{:?}",
-        refused(&w)
+        c.blind.is_empty(),
+        "of {sent} pictures of the teacher (student, small, whole): {:?}\n{:?}",
+        c.blind,
+        refused(w)
     );
     assert_eq!(
-        unasked, 0,
+        c.unasked, 0,
         "a student's host was handed another student's pictures"
     );
-    assert_eq!(
-        failed.load(Ordering::Relaxed),
-        0,
-        "a host's word was refused"
+    assert_eq!(c.failed, 0, "a host's word was refused");
+}
+
+/// **A class of 50 over the nodes' own wire: the teacher shows every student,
+/// and every student the teacher.** The same call as
+/// `call::core::tests::big::a_class_of_fifty_the_teacher_shows_every_student`,
+/// with what that run leaves out: each member is a whole call of a node, with
+/// its keys, its group, its sender and its pacer; each link is keyed by the
+/// real handshake and sealed; a picture is cut into chunks, signed, sealed for
+/// the hop, opened and put together again. The links are those of the call's
+/// cut, 16 to 21 a member, so most students have no link to the teacher.
+///
+/// Every student sends a small picture five times a second and shows the
+/// teacher alone; the teacher sends a whole picture and shows every student
+/// small. After the call has settled, in five seconds the teacher's host is
+/// handed every picture of every student, every student's host every picture
+/// of the teacher, whole, and no student's host a picture of another student.
+/// No call asks the runtime for a link beyond those of its plan.
+///
+/// Would catch, beside what the run of the cores catches: a bound of the
+/// node's wire sized for 16 members (a link's queue of control messages, the
+/// frames a host has not read); a binding or an ask lost on a full queue and
+/// not said again; and a relay that cannot seal 49 streams for a hop.
+#[tokio::test(start_paused = true)]
+#[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
+async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() {
+    let (mut w, links) = large_world(50).await;
+    let c = class_over_the_wire(&mut w, true).await;
+    println!(
+        "class of 50 over the wire: {links} links; {} pictures each in 5 s; the teacher is short of {} \
+         students; {} students are short of the teacher; links asked for beyond the plan: {}; refusals \
+         counted: {:?}",
+        c.sent,
+        c.short.len(),
+        c.blind.len(),
+        c.dialled.len(),
+        refused(&w),
     );
+    assert_class(&c, &w);
+    assert!(
+        c.dialled.is_empty(),
+        "where the devices relay no link is asked for beyond the plan (node, peer): {:?}",
+        c.dialled
+    );
+}
+
+/// **A class of 50 whose devices pass nothing on, over the nodes' own wire.**
+/// The class above with every device's relaying off, as phones have it today.
+/// No ask finds a way: nobody takes a stream for a neighbour. After five
+/// seconds a call that shows a stream nobody offers asks its node for a link
+/// to the stream's publisher, the node asks the runtime's media links, and
+/// the link comes up. The teacher ends with a link to every student, shows
+/// all 49, and all 49 show the teacher. No student asks for a link to another
+/// student.
+///
+/// Would catch, beside what the run of the cores catches: the ask for a link
+/// that the call makes and the node does not pass to the runtime; and a link
+/// that comes up outside the call's plan and is given no leg.
+#[tokio::test(start_paused = true)]
+#[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
+async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
+    const N: usize = 50;
+    let (mut w, links) = large_world(N).await;
+    let planned = (1..N)
+        .filter(|b| w.ends.contains_key(&(TEACHER, *b)))
+        .count();
+    let c = class_over_the_wire(&mut w, false).await;
+    let of_teacher = (1..N)
+        .filter(|b| w.ends.contains_key(&(TEACHER, *b)))
+        .count();
+    println!(
+        "class of {N} over the wire, nobody relays: {links} links by the plan, {planned} of them the teacher's; \
+         {} more came up because a call asked; {} pictures each in 5 s; the teacher is short of {} students; {} \
+         students are short of the teacher; refusals counted: {:?}",
+        c.dialled.len(),
+        c.sent,
+        c.short.len(),
+        c.blind.len(),
+        refused(&w),
+    );
+    assert_class(&c, &w);
+    let between: Vec<&(usize, usize)> = c
+        .dialled
+        .iter()
+        .filter(|(a, b)| *a != TEACHER && *b != TEACHER)
+        .collect();
+    assert!(
+        between.is_empty(),
+        "a student asked for a link to another student (node, peer): {between:?}"
+    );
+    assert_eq!(of_teacher, N - 1, "the teacher's links");
 }
 
 /// **One slow phone's stream over the nodes' own wire: 100 viewers, and the
