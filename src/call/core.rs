@@ -2559,8 +2559,10 @@ impl CallCore {
     fn on_tick(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
         if self.tree.poll_timeout().is_some_and(|t| now_ms >= t) {
             // Nobody grows on a line without room: not the picture, and not
-            // the number of its copies.
-            if self.line.is_some_and(|l| !l.has_room()) {
+            // the number of its copies. For those a queue that is on the
+            // line now counts too: it is a second before it has stood, and
+            // the copies were four by then.
+            if self.line.is_some_and(|l| !l.is_clear()) {
                 self.feed_tree(now_ms, TreeIn::NoRoom, out);
             }
             self.feed_tree(now_ms, TreeIn::Tick, out);

@@ -196,6 +196,14 @@ impl LineReading {
     pub fn has_room(&self) -> bool {
         self.queue_ms < LINE_ROOM_MS && self.lost < LINE_LOSES_ROOM && !self.silent
     }
+
+    /// It has room, and no queue is on it now either: more may be tried on
+    /// it. A queue that goes on is one before it stands, and `queue_ms` knows
+    /// it only once it has stood.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.has_room() && self.now_ms <= LINE_ROOM_MS
+    }
 }
 
 /// What the budget was before the line fell silent.

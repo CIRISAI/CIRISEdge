@@ -314,7 +314,8 @@ fn the_binding_of_a_new_key_reaches_a_member_with_no_link_to_the_publisher() {
 /// The call tells its tree when the far ends say its own line has no room,
 /// and the tree counts when that begins. A call of 17: a queue of 100 ms
 /// stands on node 0's line. It is counted once while that lasts, not again
-/// while the line has room, and again when the next one begins. Node 1 heard
+/// while the line has room, and again when the next one begins; a queue that
+/// is on the line now and has not stood yet counts as one. Node 1 heard
 /// nothing of its own line and counts nothing; and in a call of one cell the
 /// same reading holds nothing and is not counted.
 ///
@@ -352,6 +353,17 @@ fn a_line_without_room_is_told_to_the_tree() {
     n.run(1_000);
     assert_eq!(held(&n, 0), 2, "the next one");
     assert_eq!(held(&n, 1), 0);
+    // A queue that is on the line now and has not stood yet.
+    let begins = LineReading {
+        now_ms: 100,
+        ..LineReading::default()
+    };
+    assert!(begins.has_room() && !begins.is_clear());
+    told(&mut n, &clear);
+    n.run(5_000);
+    told(&mut n, &begins);
+    n.run(1_000);
+    assert_eq!(held(&n, 0), 3, "a queue that has not stood yet");
 
     let names: Vec<String> = (0..4).map(name_of).collect();
     let listed: Vec<(&str, u8)> = names
