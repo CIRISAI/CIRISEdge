@@ -1533,13 +1533,21 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 /// phone sends one copy.** The same call as
 /// `call::core::tests::big::one_phones_stream_reaches_a_hundred_viewers_over_one_copy`
 /// with whole calls of nodes, real keys and sealed links. Everything the phone
-/// sends, to anybody, goes through an uplink of 220 kbit/s, which one copy of
+/// sends, to anybody, goes through an uplink of 300 kbit/s, which one copy of
 /// the stream fits in and two do not. Nobody tells the phone so: its pacer
 /// reads the line as a node's does, and its call reads the pacer's budget
 /// through the node's own gauges. Its encoder does as the call tells it: a
-/// picture is no larger than the target leaves room for. The links are those
-/// of the call's cut, so most viewers have no link to the phone and none to
-/// the member it sends to.
+/// picture is no larger than the target leaves room for, and the run holds
+/// that it is never told to make one smaller. The links are those of the
+/// call's cut, so most viewers have no link to the phone and none to the
+/// member it sends to.
+///
+/// Why 300 and not less: a line that leaves sound and picture less than
+/// 100 kbit/s is told after 12 seconds to switch its camera off
+/// (`fair::VOICE_ALONE_BPS`), in a call of any size, and 220 kbit/s is such
+/// a line here: of what it carries, datagram framing takes about a fifth,
+/// control a twelfth, and seals, signatures and chunk headers about two
+/// fifths of the rest.
 ///
 /// One thing the run says for the world it runs in: how old the oldest
 /// unproved control message on each of the phone's links is. On a real line
@@ -1556,8 +1564,9 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_one_copy() {
     const N: usize = 101;
     const PHONE: usize = 0;
-    // 14 pictures a second of 700 bytes: 78 kbit/s of media, some 130 on the wire.
-    const LINE_BPS: u64 = 220_000;
+    // 14 pictures a second of 700 bytes: 78 kbit/s of media, some 130 on the
+    // wire and 163 on the line with each datagram's framing.
+    const LINE_BPS: u64 = 300_000;
     const PICTURES: u32 = 420;
     const LAST: u32 = 42;
     let (w, links) = large_world(N).await;
@@ -1746,6 +1755,10 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     assert!(
         never <= 2,
         "the phone sent to nobody in {never} seconds: {copies:?}"
+    );
+    assert!(
+        sizes.iter().all(|s| *s == 700),
+        "the phone was told to make its picture smaller: {sizes:?}"
     );
 }
 

@@ -230,6 +230,12 @@ pub struct Admission<P: PeerRef> {
     /// G8 — no upward probe (no demand step, no doubling, no stale reset)
     /// before this instant: set by an uplink-stall verdict.
     probe_hold_until_ms: u64,
+    /// What the node's line carries now, all its streams together
+    /// ([`Self::set_line_cap`]).
+    line_cap: Option<f64>,
+    /// The ceiling is what the node's line carried when it carried less
+    /// than was promised ([`Self::note_line_verdict`]).
+    line_taught: bool,
     /// G8 slow start ([`Self::set_slow_start`]).
     slow_start: bool,
     /// N4 — the probe backoff ([`Self::set_probe_backoff`]).
@@ -341,6 +347,8 @@ impl<P: PeerRef> Admission<P> {
             external_committed: _,
             external_relay_committed: _,
             probe_hold_until_ms: _,
+            line_cap: _,
+            line_taught: _,
             slow_start: _,
             probe_backoff: _,
             probe_fails: _,
@@ -414,6 +422,8 @@ impl<P: PeerRef> Admission<P> {
             external_relay_committed: 0,
             draining: BTreeMap::new(),
             probe_hold_until_ms: 0,
+            line_cap: None,
+            line_taught: false,
             slow_start: false,
             probe_backoff: false,
             probe_fails: 0,
@@ -733,6 +743,25 @@ impl<P: PeerRef> Admission<P> {
         self.probe_ttf_ms = 0;
     }
 
+    /// What the node's line carries now (bits/s), as the node's budget knows
+    /// it from what the far ends say came through; `None`: no budget is in
+    /// force, or the call is one cell. Nothing is committed past it, measured
+    /// or not: the node's pacer lets no more through, and what is over it is
+    /// thrown away, a part of every copy.
+    pub fn set_line_cap(&mut self, cap: Option<f64>) {
+        self.line_cap = cap.filter(|c| c.is_finite() && *c >= 0.0);
+    }
+
+    /// The window that is folded next reads congested because the line
+    /// carries less than this node promised. A ceiling learned so is not
+    /// opened again for somebody who waits, or because the uplink drained:
+    /// it stands until it is stale. In a call of more than one cell a member
+    /// that was shed has the stream from another, and each try for it costs
+    /// all who take the stream from here a few seconds of it.
+    pub fn note_line_verdict(&mut self) {
+        self.line_taught = true;
+    }
+
     /// Whether an upward probe is held now ([`Self::hold_probe`]).
     #[must_use]
     pub fn probe_held(&self, now_ms: u64) -> bool {
@@ -896,8 +925,9 @@ impl<P: PeerRef> Admission<P> {
     /// is the one path nothing can replace.
     #[allow(clippy::cast_precision_loss)]
     fn measured_bps(&self) -> f64 {
-        let Some(c) = self.ceiling_bps else {
-            return f64::INFINITY;
+        let c = match (self.ceiling_bps, self.line_cap) {
+            (None, None) => return f64::INFINITY,
+            (c, l) => c.unwrap_or(f64::INFINITY).min(l.unwrap_or(f64::INFINITY)),
         };
         let m = self.class.fraction.map_or(c, |f| f * c);
         if self.is_root {
@@ -1387,6 +1417,8 @@ impl<P: PeerRef> Admission<P> {
                 // room in seconds after a cap lifts, not after the 60 s
                 // staleness, and its children move back one per dwell.
                 let reopening = self.is_root && self.probe_backoff;
+                // A ceiling the line taught stands until it is stale.
+                let opens = !self.line_taught;
                 // Row RO: demand nobody has waited on for a dwell lapses.
                 if reopening
                     && self.demand
@@ -1400,7 +1432,8 @@ impl<P: PeerRef> Admission<P> {
                 let short =
                     (self.committed_bps() + self.cfg.stream_bps) as f64 > self.hard_limit_bps();
                 if reopening {
-                    if (self.demand || self.drained_for_hold(now_ms))
+                    if opens
+                        && (self.demand || self.drained_for_hold(now_ms))
                         && !self.over_claim_flagged
                         && !held
                         && !backoff
@@ -1420,7 +1453,7 @@ impl<P: PeerRef> Admission<P> {
                         self.ceiling_bps = Some(c);
                         log.record(now_ms, &self.me, DecisionKind::Ceiling, None, c as i64, why);
                     }
-                } else if self.demand && !self.over_claim_flagged && !held && !backoff {
+                } else if opens && self.demand && !self.over_claim_flagged && !held && !backoff {
                     self.demand = false;
                     self.note_widen(now_ms);
                     // From what the hard limit reads now (a publisher's
@@ -1444,6 +1477,7 @@ impl<P: PeerRef> Admission<P> {
                     && now_ms.saturating_sub(self.last_congested_ms) >= self.ceiling_stale_ms
                 {
                     self.ceiling_bps = None;
+                    self.line_taught = false;
                     self.reset_probe_memory();
                     self.ceiling_stale_ms = (self.ceiling_stale_ms * 2).min(CEILING_STALE_MAX_MS);
                     log.record(now_ms, &self.me, DecisionKind::Ceiling, None, 0, "stale");
@@ -1787,6 +1821,66 @@ mod tests {
             congested,
             capacity_bps: congested.then_some(sent_bps),
         }
+    }
+
+    /// Nothing is admitted past what the node's line carries, measured or not.
+    /// A publisher that nothing has measured takes three children on its
+    /// probe. With a line for two and a half streams it takes two, and the
+    /// third is refused for room; with no line it takes the third.
+    /// Mutation: without the cap in `measured_bps` the third is admitted.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn nothing_is_admitted_past_what_the_line_carries() {
+        let admits = |line: Option<f64>| {
+            let cfg = ControllerConfig::interactive();
+            let mut a = Admission::publisher(0u32, cfg.clone(), None);
+            roster(&mut a);
+            a.set_probe_streams(3);
+            a.set_line_cap(line.map(|streams| streams * cfg.stream_bps as f64));
+            let mut rng = SplitMix64(1);
+            let mut log = DecisionLog::new(64);
+            let said: Vec<AdmitDecision> = [1, 2, 3]
+                .iter()
+                .map(|s| a.request(0, &req(*s, Role::Primary), &mut rng, &mut log))
+                .collect();
+            let of = said.iter();
+            of.filter(|d| matches!(d, AdmitDecision::Admit { .. }))
+                .count()
+        };
+        assert_eq!(admits(None), 3);
+        assert_eq!(admits(Some(2.5)), 2);
+        // A publisher's first child is admitted under any line.
+        assert_eq!(admits(Some(0.2)), 1);
+    }
+
+    /// A ceiling that the line taught stands until it is stale. The line
+    /// carried less than the publisher promised: the second child goes. The
+    /// uplink then drains and stays drained, which opens any other ceiling
+    /// again within seconds (the test below). This one stands for the whole
+    /// of `CEILING_STALE_MS`, and then there is none.
+    /// Mutation: without `opens` in the re-opening it steps up after the hold.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_ceiling_the_line_taught_stands_until_it_is_stale() {
+        let (mut a, mut log, cfg) = publisher_of_two();
+        a.set_probe_backoff(true);
+        let bps = cfg.stream_bps as f64;
+        a.note_line_verdict();
+        assert_eq!(
+            a.on_egress_window(1_000, &window(bps, true), &mut log),
+            vec![2]
+        );
+        let c0 = a.ceiling_bps().expect("a ceiling");
+        let mut t = 2_000;
+        while t < 1_000 + CEILING_STALE_MS {
+            a.set_uplink_drained(t, true);
+            let _ = a.on_egress_window(t, &window(bps, false), &mut log);
+            assert_eq!(a.ceiling_bps(), Some(c0), "it stands at {t}");
+            t += 1_000;
+        }
+        a.set_uplink_drained(t, true);
+        let _ = a.on_egress_window(t, &window(bps, false), &mut log);
+        assert_eq!(a.ceiling_bps(), None, "stale at {t}");
     }
 
     /// Row ProbeAfterDrain — a congestion-taught ceiling re-opens by probing

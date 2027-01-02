@@ -2327,9 +2327,15 @@ fn handed_in(r: &mut Room, ms: u64, stream: StreamId) -> Vec<u64> {
 /// 38 kbit/s, and all five members next to P take it from P. Then P's budget
 /// comes into force and leaves media 60 kbit/s: one copy and not two. P
 /// keeps one child and sheds four, and all five are handed every chunk as
-/// before, four of them over the one P kept. With 110 kbit/s P keeps two.
-/// Nothing stalls and no queue stands anywhere in this run: the pacer holds
-/// the node to its line, and the budget's rate is all the tree has to go by.
+/// before, four of them over the one P kept. Nothing stalls and no queue
+/// stands anywhere in this run: the pacer holds the node to its line, and
+/// the budget's rate is all the tree has to go by.
+///
+/// The budget then says 110 kbit/s, which is two copies. That is no proof
+/// that the line carries two, and P does not try until a minute after the
+/// line last carried less than P had promised: it sends one copy up to the
+/// 75th second of the run. Then the ceiling is stale, P tries, and takes two
+/// and not three.
 ///
 /// A member with a standby parent is handed every chunk twice here: the
 /// standby sends the base layer, and all of this run's chunks are that.
@@ -2363,8 +2369,13 @@ fn a_publisher_on_a_narrow_line_sends_as_many_copies_as_it_carries() {
     let direct = (1..6).filter(|m| r.primary(*m, sp) == Some(0)).count();
     assert_eq!(direct, 1, "four take it from the one P kept");
 
+    // The line bound in the 21st second; it is the 40th now.
     r.line.insert(0, 110_000.0);
-    r.run(40_000, &[(0, sp)]);
+    for _ in 0..7 {
+        r.run(5_000, &[(0, sp)]);
+        assert_eq!(copies(&r).len(), 1, "not tried at {} ms", r.now);
+    }
+    r.run(60_000, &[(0, sp)]);
     assert_eq!(
         copies(&r).len(),
         2,

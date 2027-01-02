@@ -337,7 +337,11 @@ struct RelayedStamp {
     sealed: (u64, u64),
 }
 
-/// A stream's measured rate: bits/s over 1 s windows, EWMA.
+/// A stream's measured rate: bits/s over 1 s windows, EWMA. It is counted
+/// from the stream's first chunk: the time before it says nothing of the
+/// stream, and averaged in it made a stream that had just begun look a third
+/// of what it was, and a half a second later, so that a node took it for
+/// two copies where its line carried one.
 #[derive(Debug, Clone, Default)]
 struct Rate {
     win_full: u64,
@@ -349,7 +353,11 @@ struct Rate {
 }
 
 impl Rate {
-    fn add(&mut self, bytes: u64, audio: bool) {
+    fn add(&mut self, now_ms: u64, bytes: u64, audio: bool) {
+        if self.windows == 0 && self.win_full == 0 {
+            // The first chunk: the first window begins here.
+            self.since_ms = now_ms;
+        }
         self.win_full += bytes;
         if audio {
             self.win_audio += bytes;
@@ -361,6 +369,12 @@ impl Rate {
         let dt = now_ms.saturating_sub(self.since_ms);
         if dt < 1_000 {
             return false;
+        }
+        if self.windows == 0 && self.win_full == 0 {
+            // Nothing of the stream yet: it is priced at the least, as
+            // before, and this second is no window of it.
+            self.since_ms = now_ms;
+            return true;
         }
         let secs = dt as f64 / 1_000.0;
         let full = self.win_full as f64 * 8.0 / secs;
@@ -1113,6 +1127,28 @@ impl AlmState {
             self.label(super::labels::ALM_LINE_BOUND);
         }
         self.line_bps = line;
+        self.cap_at_the_line();
+    }
+
+    /// Every admission on this uplink commits no more than the line carries
+    /// ([`Self::line_verdict`]).
+    fn cap_at_the_line(&mut self) {
+        let cap = self.line_verdict();
+        self.own.set_line_cap(cap);
+        for (a, _) in self.shares.values_mut() {
+            a.set_line_cap(cap);
+        }
+        for a in self.relays.values_mut() {
+            a.set_line_cap(cap);
+        }
+    }
+
+    /// What this node has promised of its uplink: every child of every
+    /// stream, its own and those it passes on (bits/s).
+    fn promised_bps(&self) -> u64 {
+        let own = self.own_admissions().map(|(_, a)| a.committed_bps());
+        let passed = self.relays.values().map(Admission::committed_bps);
+        own.sum::<u64>() + passed.sum::<u64>()
     }
 
     /// What this node's line carries, where that is known and the call is
@@ -1125,9 +1161,19 @@ impl AlmState {
     /// own meter sees none of that: it counts what was handed to the pacer.
     /// So a node on a narrow line went on admitting, and every copy of its
     /// stream came in pieces (a phone on 220 kbit/s sent to nine members and
-    /// none was handed a whole picture). With this the window reads as the
-    /// budget does, and what is over it is shed as at any other verdict:
-    /// standbys first, the last child of an own stream never.
+    /// none was handed a whole picture).
+    ///
+    /// Two things follow from it. Nothing is admitted past the line
+    /// ([`Admission::set_line_cap`]). And where the line carries less than
+    /// was promised, the window reads congested at what the line carries,
+    /// and what is over it is shed as at any other verdict: standbys first,
+    /// the last child of an own stream never. A ceiling learned so stands
+    /// until it is stale ([`Admission::note_line_verdict`]).
+    ///
+    /// The budget's rate is no measure of what more the line would carry: it
+    /// climbs while the node sends less than it may (to 452 kbit/s on a line
+    /// of 220, measured). So room under it is not proof, and is not tried
+    /// for often.
     ///
     /// A call of one cell is left as it was. There every member takes a
     /// stream from its publisher, a member that is shed has nobody else to
@@ -2207,7 +2253,7 @@ impl AlmState {
     pub(super) fn on_own_published(&mut self, bytes: u64, base_or_audio: bool) {
         let now = self.now_ms();
         self.own_published_ms.insert(self.own_stream, now);
-        self.own_rate.add(bytes, base_or_audio);
+        self.own_rate.add(now, bytes, base_or_audio);
     }
 
     /// v45 — this node published `bytes` of its own `stream` (the primary
@@ -2221,9 +2267,9 @@ impl AlmState {
         let now = self.now_ms();
         self.own_published_ms.insert(stream, now);
         if self.own_set && stream == self.own_stream {
-            self.own_rate.add(bytes, base_or_audio);
+            self.own_rate.add(now, bytes, base_or_audio);
         } else if let Some((_, r)) = self.shares.get_mut(&stream) {
-            r.add(bytes, base_or_audio);
+            r.add(now, bytes, base_or_audio);
         }
     }
 
@@ -2550,7 +2596,7 @@ impl AlmState {
             self.rates
                 .entry(stream)
                 .or_default()
-                .add(bytes, base_or_audio);
+                .add(now, bytes, base_or_audio);
         }
         Some(age_ms)
     }
@@ -3141,9 +3187,19 @@ impl AlmState {
     fn fold_egress_window(&mut self, now: u64, mut w: EgressWindow) -> Vec<Outgoing> {
         let mut out = Vec::new();
         let one = self.own_rate.costs().0 as f64;
-        if let Some(line) = self.line_verdict() {
+        self.cap_at_the_line();
+        #[allow(clippy::cast_precision_loss)] // bits/s, far below 2^52
+        let over = self
+            .line_verdict()
+            .filter(|line| self.promised_bps() as f64 > *line);
+        if let Some(line) = over {
             w.congested = true;
             w.capacity_bps = Some(w.capacity_bps.map_or(line, |c| c.min(line)));
+            let own = std::iter::once(&mut self.own);
+            let shares = self.shares.values_mut().map(|(a, _)| a);
+            for a in own.chain(shares).chain(self.relays.values_mut()) {
+                a.note_line_verdict();
+            }
         }
         if self.uplink_stall {
             w.congested = true;
@@ -4744,6 +4800,35 @@ mod tests {
 
     fn s(b: u8) -> StreamId {
         StreamId([b; 32])
+    }
+
+    /// A stream's rate is counted from its first chunk. Five seconds pass
+    /// before the stream begins: it is priced at the least and no window is
+    /// counted. It begins at 5.4 s with 100 kbit/s. The second that ends at
+    /// 6.0 s holds 0.6 s of it and is no window; the first window ends one
+    /// second after the first chunk, and gives 100 kbit/s.
+    /// Mutations: with the idle seconds counted as windows the stream is
+    /// priced at 19 kbit/s at 6.0 s; with the window begun before the first
+    /// chunk, at 62.
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s
+    fn a_streams_rate_is_counted_from_its_first_chunk() {
+        let mut r = Rate::default();
+        for t in 1..=5 {
+            assert!(r.roll(t * 1_000), "priced again at {t} s");
+            assert_eq!(r.costs().0, MIN_STREAM_BPS as u64);
+        }
+        // 250 bytes every 20 ms: 100 kbit/s.
+        let mut priced = Vec::new();
+        for t in (5_400..6_400).step_by(20) {
+            r.add(t, 250, false);
+            if t % 250 == 0 && r.roll(t) {
+                priced.push((t, r.costs().0));
+            }
+        }
+        assert_eq!(priced, vec![], "no window before a second of the stream");
+        assert!(r.roll(6_400));
+        assert_eq!(r.costs().0, 100_000);
     }
 
     /// 45.3 row DR — the drain enters at the stall bound, holds while the
