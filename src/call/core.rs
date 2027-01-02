@@ -2948,6 +2948,7 @@ impl CallCore {
             HostCmd::Subscribe { stream, cap } => {
                 self.subscribed.insert(stream);
                 self.refresh_routes();
+                self.feed_tree(now_ms, TreeIn::Shown { stream, on: true }, out);
                 self.feed_tree(now_ms, TreeIn::Layers { stream, cap }, out);
             }
             HostCmd::LookAt { stream, on } => {
@@ -2963,6 +2964,9 @@ impl CallCore {
             HostCmd::Unsubscribe { stream } => {
                 self.subscribed.remove(&stream);
                 self.refresh_routes();
+                // The parents are told, and stop sending it, unless somebody
+                // takes the stream from this node.
+                self.feed_tree(now_ms, TreeIn::Shown { stream, on: false }, out);
             }
             HostCmd::UseEpoch(epoch) => self.use_epoch(now_ms, epoch, keys, out),
             HostCmd::HoldMedia(on) => {

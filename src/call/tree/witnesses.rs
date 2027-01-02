@@ -1286,3 +1286,163 @@ fn only_a_whole_ask_is_obeyed_or_passed_up() {
         "P sends R all of it until R says it again"
     );
 }
+
+/// How many chunks of `stream`, of either layer, have reached member `i`.
+fn got_all(r: &Room, i: usize, stream: StreamId) -> u64 {
+    r.got_at(i, stream, Layer::BASE) + r.got_at(i, stream, UPPER)
+}
+
+/// The UNSUBSCRIBEs and SUBSCRIBEs for `stream` that `from` sent `to` after `since`.
+fn leaves_and_asks(
+    r: &Room,
+    from: usize,
+    to: usize,
+    stream: StreamId,
+    since: u64,
+) -> (usize, usize) {
+    let after = |f: &dyn Fn(&CallFrameOwned) -> bool| {
+        r.frames(from, to)
+            .into_iter()
+            .filter(|(at, fr)| *at > since && f(fr))
+            .count()
+    };
+    (
+        after(&|f| matches!(f, CallFrameOwned::Unsubscribe(s) if *s == stream)),
+        after(&|f| matches!(f, CallFrameOwned::Subscribe(s) if s.stream == stream)),
+    )
+}
+
+/// **A stream the viewer does not show is not sent.** X takes P's picture from
+/// P. Its host unsubscribes: X tells P, once, P sends X nothing more of it, and
+/// X asks nobody for it. Its host subscribes again: X takes it from P again.
+///
+/// Would catch: an unsubscribe that stops at this node, so the parent keeps
+/// sending and the chunks are dropped here (as up to 47.11.2); a node that
+/// leaves and asks again; one that cannot come back.
+#[test]
+fn a_stream_the_viewer_does_not_show_is_not_sent() {
+    // 0 = P, 1 = X.
+    let mut r = Room::new(2, &[]);
+    let sp = r.publish(0);
+    run_layers(&mut r, 8_000, sp);
+    assert_eq!(r.primary(1, sp), Some(0), "the premise: X takes it from P");
+    assert!(got_all(&r, 1, sp) > 0);
+
+    let at = r.now;
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    // The tree's next tick leaves the parent.
+    run_layers(&mut r, 250, sp);
+    let before = got_all(&r, 1, sp);
+    run_layers(&mut r, 10_000, sp);
+    assert_eq!(got_all(&r, 1, sp), before, "P sends X nothing of it");
+    assert_eq!(r.primary(1, sp), None);
+    assert_eq!(
+        leaves_and_asks(&r, 1, 0, sp, at),
+        (1, 0),
+        "told once, asked never"
+    );
+
+    let at = r.now;
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: true,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(r.primary(1, sp), Some(0), "X takes it from P again");
+    assert!(
+        got_all(&r, 1, sp) >= before + n,
+        "more than half of what P sealed since reached X: {} of {}",
+        got_all(&r, 1, sp) - before,
+        2 * n
+    );
+    assert_eq!(leaves_and_asks(&r, 1, 0, sp, at).0, 0);
+}
+
+/// **A relay keeps a stream its own viewer does not show while somebody takes
+/// it from there, and leaves it when nobody does.** R's viewer does not show
+/// P; L, behind R, does. R goes on taking it from P, for what L shows and no
+/// more, and L misses nothing. When L does not show it either, L leaves R, R
+/// leaves P, and nothing of the stream goes anywhere.
+///
+/// Would catch: a relay that drops a stream under its listeners when its own
+/// viewer stops showing it; one that keeps taking a stream nobody needs; one
+/// that asks for all of it when its only listener shows it small.
+#[test]
+fn a_relay_keeps_a_stream_while_somebody_takes_it_from_there() {
+    let (mut r, sp) = layered_chain(&[(0, 1), (1, 0), (1, 2), (2, 1)]);
+    let dot = Some(LayerPolicy::BLINKING_DOT);
+    let upper = |r: &Room| [r.got_at(1, sp, UPPER), r.got_at(2, sp, UPPER)];
+    let base = |r: &Room| [r.got_at(1, sp, Layer::BASE), r.got_at(2, sp, Layer::BASE)];
+
+    // R's viewer does not show P. L shows it large.
+    let (u, b) = (upper(&r), base(&r));
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(r.primary(1, sp), Some(0), "R still takes it, for L");
+    assert_eq!(upper(&r), [u[0] + n, u[1] + n], "L misses nothing");
+    assert_eq!(base(&r), [b[0] + n, b[1] + n]);
+    assert_eq!(asks(&r, 1, 0, sp).0, None, "for all of it, which L shows");
+
+    // L shows P small: R takes the base layer from P, for L alone.
+    let (u, b) = (upper(&r), base(&r));
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: dot,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp).0, dot);
+    assert_eq!(upper(&r), u, "nothing above the base layer leaves P");
+    assert_eq!(base(&r), [b[0] + n, b[1] + n]);
+
+    // L does not show P either: nobody needs the stream behind P.
+    let at = r.now;
+    r.event(
+        2,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    // L's tick leaves R; R's next tick leaves P.
+    run_layers(&mut r, 500, sp);
+    let (u, b) = (upper(&r), base(&r));
+    run_layers(&mut r, 10_000, sp);
+    assert_eq!((upper(&r), base(&r)), (u, b), "nothing of it goes anywhere");
+    assert_eq!((r.primary(1, sp), r.primary(2, sp)), (None, None));
+    assert_eq!(leaves_and_asks(&r, 2, 1, sp, at), (1, 0), "L told R once");
+    assert_eq!(leaves_and_asks(&r, 1, 0, sp, at), (1, 0), "R told P once");
+
+    // R's viewer shows P again: R takes it from P; L, which does not, gets none.
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: true,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(r.primary(1, sp), Some(0));
+    assert!(
+        r.got_at(1, sp, Layer::BASE) >= b[0] + n / 2,
+        "R has it again"
+    );
+    assert_eq!(r.got_at(2, sp, Layer::BASE), b[1], "L gets none of it");
+}

@@ -530,6 +530,11 @@ pub(super) struct AlmState {
     /// asks its primary again when what it and its listeners need is no
     /// longer that.
     asked: BTreeMap<(StreamId, MemberIx), Option<LayerPolicy>>,
+    /// The streams this node's own viewer does not take (the host
+    /// unsubscribed). Such a stream is still taken while somebody takes it
+    /// from here, and for no more than they ask ([`Self::upstream_ask`]);
+    /// with nobody, its parents are left ([`Self::needed`]).
+    declined: BTreeSet<StreamId>,
     /// What the host should hear of (relay status), drained by the caller.
     pub(super) events: Vec<TreeEvent>,
     /// The last `RelayStatus` emitted, and the one seen last tick (a value
@@ -794,6 +799,7 @@ impl AlmState {
             has_sound: BTreeSet::new(),
             wanted_layers: BTreeMap::new(),
             asked: BTreeMap::new(),
+            declined: BTreeSet::new(),
             events: Vec::new(),
             relay_status: None,
             relay_status_pending: None,
@@ -1193,6 +1199,29 @@ impl AlmState {
         self.asks_whole.insert(peer);
     }
 
+    /// The host's viewer takes `stream` or not (`Call::subscribe`,
+    /// `Call::unsubscribe`). The next tick leaves the parents of a stream
+    /// nobody needs here, or chooses one again. Only a stream the tree knows
+    /// is kept, so the set is no larger than the tree's own tables.
+    pub(super) fn set_declined(&mut self, stream: StreamId, declined: bool) {
+        if !declined {
+            self.declined.remove(&stream);
+        } else if self.sels.contains_key(&stream) || self.bound_publisher.contains_key(&stream) {
+            self.declined.insert(stream);
+        }
+    }
+
+    /// Whether this node takes `stream` at all: its own viewer shows it, or
+    /// somebody takes it from here (a listener, one on standby, or one shed
+    /// whose drain has not ended).
+    pub(super) fn needed(&self, stream: StreamId) -> bool {
+        !self.declined.contains(&stream)
+            || self
+                .relays
+                .get(&stream)
+                .is_some_and(|a| !a.forwarding_to().is_empty())
+    }
+
     /// 45.3 (R31 SelfStamp) — whether this node is withholding any of its
     /// own media now: its uplink stalled, a drain on, or row STALE dropping.
     pub(super) fn withholding_media(&self) -> bool {
@@ -1375,6 +1404,7 @@ impl AlmState {
             layer_caps,
             asks_whole,
             asked,
+            declined: _,
             has_sound: _,
             pending_out,
             offered_at,
@@ -2147,18 +2177,28 @@ impl AlmState {
     /// A listener that takes the stream whole counts with its cap, one on
     /// standby with the base layer, which is what a standby is sent. A relay
     /// whose viewer shows a speaker small so still asks for all of it while
-    /// one listener behind it shows that speaker large.
+    /// one listener behind it shows that speaker large, and one whose viewer
+    /// declined the stream asks for what its listeners show.
     pub(super) fn upstream_ask(&self, stream: StreamId) -> Option<LayerPolicy> {
-        let mut most = *self.wanted_layers.get(&stream)?;
+        // Its own viewer: nothing of a stream it declined, else its cap, else
+        // everything.
+        let mut most = if self.declined.contains(&stream) {
+            None
+        } else {
+            Some(*self.wanted_layers.get(&stream)?)
+        };
         if let Some(adm) = self.relays.get(&stream) {
             for (child, role) in adm.forwarding_to() {
                 let cap = match role {
                     Role::Primary => self.cap_of(stream, child)?,
                     Role::Standby => LayerPolicy::BLINKING_DOT,
                 };
-                most = most.join(cap);
+                most = Some(most.map_or(cap, |m| m.join(cap)));
             }
         }
+        // Nobody needs it: the parents are being left ([`Self::needed`]), and
+        // a SUBSCRIBE that still goes out asks for the least there is.
+        let most = most.unwrap_or(LayerPolicy::BLINKING_DOT);
         (most != LayerPolicy::UNCAPPED).then_some(most)
     }
 
@@ -2624,6 +2664,8 @@ impl AlmState {
             .sels
             .iter()
             .filter_map(|(stream, sel)| Some((*stream, *sel.primary()?)))
+            // A stream nobody needs here is left at the next tick, not asked for.
+            .filter(|(stream, _)| self.needed(*stream))
             .filter(|(stream, parent)| {
                 self.asked.get(&(*stream, *parent)) != Some(&self.upstream_ask(*stream))
             })
@@ -2778,10 +2820,20 @@ impl AlmState {
                 .relays
                 .get(&s)
                 .is_some_and(|a| a.ledger().values().any(|c| c.role == Role::Primary));
+            let wanted = self.needed(s);
             let mut log = std::mem::take(&mut self.log);
             let sel = self.sels.get_mut(&s).expect("present");
             sel.set_has_children(has_children);
-            let acts = sel.tick(now, &mut self.rng, &mut log);
+            // A stream nobody needs here: every parent is left, and told so.
+            let mut acts = sel.set_wanted(now, wanted, &mut log);
+            let left: Vec<MemberIx> = acts
+                .iter()
+                .filter_map(|a| match a {
+                    SelectorAction::Unsubscribe { parent } => Some(*parent),
+                    SelectorAction::Subscribe { .. } => None,
+                })
+                .collect();
+            acts.extend(sel.tick(now, &mut self.rng, &mut log));
             if let Some(failed) = sel.take_failover() {
                 self.failing_over.insert(s, failed);
             }
@@ -2791,6 +2843,27 @@ impl AlmState {
                 self.label(super::labels::ALM_SOUND_ALONE);
             }
             out.extend(self.action_frames(s, acts));
+            // The publisher sends a member that has not chosen a parent yet
+            // (the join gap): it is told too, once, unless it was a parent
+            // and has just been told.
+            if !wanted {
+                if let Some(publisher) = self.publisher_of.get(&s).copied() {
+                    if left.contains(&publisher) {
+                        self.told_publisher.insert(s);
+                    } else if self.peers.contains(&publisher) && self.told_publisher.insert(s) {
+                        out.push(Outgoing {
+                            to: publisher,
+                            frame: frame(
+                                &self.hashes,
+                                s,
+                                &ControlMsg::Unsubscribe {
+                                    subscriber: self.me,
+                                },
+                            ),
+                        });
+                    }
+                }
+            }
             let moved = self.receiver_move(s, now);
             out.extend(moved);
             self.sync_upstream(s);
@@ -3483,6 +3556,15 @@ pub enum TreeIn<'a> {
     /// The member's end said that what it asks for on a SUBSCRIBE is the most
     /// that it and its listeners need ([`crate::call::wire::Carries`]).
     AsksWhole(MemberIx),
+    /// This node's viewer takes `stream` or not. A stream it does not take
+    /// is still carried for those who take it from here, and left when
+    /// nobody does.
+    Shown {
+        /// The stream.
+        stream: StreamId,
+        /// Whether the viewer takes it.
+        on: bool,
+    },
     /// This node's own stream's backlog stamp, signed (`None`: its uplink is
     /// under the stale budget).
     OwnStamp(Option<Box<[u8; STAMP_LEN]>>),
@@ -3614,7 +3696,11 @@ impl RoomTree {
         // Media does not.
         let asks_may_move = matches!(
             ev,
-            TreeIn::Tick | TreeIn::Frame { .. } | TreeIn::PeerDown(_) | TreeIn::AsksWhole(_)
+            TreeIn::Tick
+                | TreeIn::Frame { .. }
+                | TreeIn::PeerDown(_)
+                | TreeIn::AsksWhole(_)
+                | TreeIn::Shown { .. }
         );
         match ev {
             TreeIn::Tick => {
@@ -3736,6 +3822,7 @@ impl RoomTree {
                 Self::send(out, frames);
             }
             TreeIn::AsksWhole(m) => self.st.note_asks_whole(m),
+            TreeIn::Shown { stream, on } => self.st.set_declined(stream, !on),
             TreeIn::OwnStamp(f) => self.st.set_own_stamp(f),
             TreeIn::SendFailed { to, stream, frame } => {
                 if matches!(frame, CallFrameOwned::Admit(..)) {

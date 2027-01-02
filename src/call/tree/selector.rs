@@ -284,6 +284,8 @@ pub struct ParentSelector<P: PeerRef> {
     /// last heard on any path, and when last ([`RESAY_FIRST_MS`]).
     resaid: u32,
     resaid_at_ms: u64,
+    /// Whether this node takes the stream at all ([`Self::set_wanted`]).
+    wanted: bool,
 }
 
 impl<P: PeerRef> ParentSelector<P> {
@@ -325,6 +327,7 @@ impl<P: PeerRef> ParentSelector<P> {
             late_moved: false,
             resaid: 0,
             resaid_at_ms: 0,
+            wanted: true,
         }
     }
 
@@ -367,6 +370,7 @@ impl<P: PeerRef> ParentSelector<P> {
             late_moved: _,
             resaid: _,
             resaid_at_ms: _,
+            wanted: _,
         } = self;
         if let Some(m) = to(me) {
             *me = m;
@@ -436,6 +440,57 @@ impl<P: PeerRef> ParentSelector<P> {
     /// Tell the selector whether this node has admitted children.
     pub fn set_has_children(&mut self, has: bool) {
         self.has_children = has;
+    }
+
+    /// Whether this node takes the stream at all: its own viewer shows it, or
+    /// somebody takes it from here. While it does not, every parent is left
+    /// (an UNSUBSCRIBE each, which is what stops a parent sending), none is
+    /// chosen, and no answer is waited for. The candidates and their offers
+    /// are kept, so that a parent is chosen at the next tick once the stream
+    /// is wanted again. Leaving is no failure: nothing is counted against a
+    /// parent and nothing is reported as a failover.
+    pub fn set_wanted(
+        &mut self,
+        now_ms: u64,
+        wanted: bool,
+        log: &mut DecisionLog,
+    ) -> Vec<SelectorAction<P>> {
+        let mut out = Vec::new();
+        if wanted == self.wanted {
+            return out;
+        }
+        self.wanted = wanted;
+        if wanted {
+            return out;
+        }
+        let me = self.me.clone();
+        for (p, c) in &mut self.cands {
+            if c.link != Link::None {
+                c.link = Link::None;
+                log.record(
+                    now_ms,
+                    &me,
+                    DecisionKind::Unsubscribe,
+                    Some(p),
+                    0,
+                    "stream not wanted",
+                );
+                out.push(SelectorAction::Unsubscribe { parent: p.clone() });
+            }
+        }
+        self.primary = None;
+        self.standby = None;
+        self.failed_over = None;
+        self.parentless_since_ms = None;
+        self.turned_down = None;
+        self.primary_shed_at = None;
+        out
+    }
+
+    /// Whether this node takes the stream at all ([`Self::set_wanted`]).
+    #[must_use]
+    pub fn wanted(&self) -> bool {
+        self.wanted
     }
 
     /// The room roster (membership gate, CC 5.4.6 / E1 item 1 / 6.1.6).
@@ -1570,6 +1625,9 @@ impl<P: PeerRef> ParentSelector<P> {
         log: &mut DecisionLog,
     ) -> Vec<SelectorAction<P>> {
         let mut out = Vec::new();
+        if !self.wanted {
+            return out;
+        }
         if self.join_at.is_none() {
             let delay = if self.cfg.jitter {
                 rng.range_u64(0, self.cfg.join_jitter_ms + 1)
