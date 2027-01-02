@@ -311,6 +311,98 @@ fn the_binding_of_a_new_key_reaches_a_member_with_no_link_to_the_publisher() {
     assert_eq!(sent_kind(&n, 1, 2, BINDING), 2);
 }
 
+/// A host is handed of a stream what it asked for, whatever its node takes of
+/// it for others. A call of 17: 0 publishes a picture of two layers with
+/// sound, 1 has a link to 0 and to 2, and 2 has none to 0. 2 shows 0 whole, so
+/// 1 takes the whole of it for 2. 1's own host asked for the sound alone: it
+/// is handed the sound and no picture. Then it asks for the small picture: it
+/// is handed the base layer and not the rest. 2 is handed both layers and the
+/// sound all the while.
+///
+/// Would catch: a node that hands its host all it receives of a stream the
+/// host takes a part of. In a class of 50 where a student spoke, students
+/// whose devices passed the speaker's picture on to the teacher were handed
+/// it too, 175 pictures in five seconds, though their hosts had asked for the
+/// sound alone (CIRISEdge#1334).
+#[test]
+fn a_host_is_handed_what_it_asked_for_and_not_what_its_node_passes_on() {
+    // The sound frames, the base layers and the layers above them that
+    // `node` was handed.
+    fn handed(n: &Net, node: usize) -> (usize, usize, usize) {
+        let of =
+            |f: fn(&ReceivedFrame) -> bool| n.nodes[node].frames.iter().filter(|x| f(x)).count();
+        (
+            of(|f| f.codec == CodecClass::Opaque),
+            of(|f| f.codec != CodecClass::Opaque && f.layer == Layer::BASE),
+            of(|f| f.codec != CodecClass::Opaque && f.layer != Layer::BASE),
+        )
+    }
+    let mut n = large_call(&[(0, 1), (1, 2)]);
+    let shows = |cap| View {
+        shown: Some(BTreeSet::from([name_of(0)])),
+        cap,
+    };
+    n.nodes[1].view = Some(shows(Some(LayerPolicy::SOUND_ONLY)));
+    n.nodes[2].view = Some(shows(None));
+    let stream = publish_video(&mut n, 0);
+    n.run(2_000);
+    let speak = |n: &mut Net, from: u32| {
+        for i in from..from + 10 {
+            layered(n, 0, stream, i, 200, 600);
+            n.say(0, stream, "word");
+            n.run(100);
+        }
+        n.run(500);
+    };
+    speak(&mut n, 0);
+    assert_eq!(
+        handed(&n, 2),
+        (10, 10, 10),
+        "2 shows it whole: {}",
+        n.dump()
+    );
+    assert_eq!(
+        handed(&n, 1),
+        (10, 0, 0),
+        "1 asked for the sound alone: {}",
+        n.dump()
+    );
+    n.host(
+        1,
+        HostCmd::Subscribe {
+            stream,
+            cap: Some(LayerPolicy::BLINKING_DOT),
+        },
+    );
+    n.run(500);
+    n.nodes[1].frames.clear();
+    n.nodes[2].frames.clear();
+    speak(&mut n, 10);
+    assert_eq!(
+        handed(&n, 2),
+        (10, 10, 10),
+        "2 shows it whole: {}",
+        n.dump()
+    );
+    assert_eq!(
+        handed(&n, 1),
+        (10, 10, 0),
+        "1 asked for the small picture: {}",
+        n.dump()
+    );
+    // What was not for the host is counted.
+    let not_asked = n.nodes[1]
+        .core
+        .counts_all()
+        .get("call_frame_not_asked")
+        .copied();
+    assert_eq!(
+        not_asked,
+        Some(30),
+        "20 pictures of two layers, then 10 upper layers"
+    );
+}
+
 /// The call tells its tree when the far ends say its own line has no room,
 /// and the tree counts when that begins. A call of 17: a queue of 100 ms
 /// stands on node 0's line. It is counted once while that lasts, not again

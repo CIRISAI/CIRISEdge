@@ -1186,6 +1186,10 @@ pub struct CallCore {
     /// This node has a keeper for its own streams.
     keeper: bool,
     subscribed: HashSet<StreamId>,
+    /// What the host asked for of a stream it takes a part of. The node takes
+    /// the most that its host and its listeners need, and what is for the
+    /// listeners alone is not handed to the host ([`Self::asked_for`]).
+    caps: HashMap<StreamId, LayerPolicy>,
     bound_streams: BTreeMap<StreamId, MemberIx>,
     ending: Vec<(StreamId, u64)>,
     rng: StdRng,
@@ -1283,6 +1287,7 @@ impl CallCore {
             room_told: None,
             keeper: false,
             subscribed: HashSet::new(),
+            caps: HashMap::new(),
             bound_streams: BTreeMap::new(),
             ending: Vec::new(),
             rng,
@@ -2589,6 +2594,9 @@ impl CallCore {
         self.recv.tick(now_ms, &mut r);
         for o in r {
             match o {
+                RecvOut::Deliver(f) if !self.asked_for(&f) => {
+                    self.bump("call_frame_not_asked", out);
+                }
                 RecvOut::Deliver(f) => out.push(CoreOut::Frame(f)),
                 RecvOut::Ask { link, bytes } => out.push(CoreOut::Ask { link, bytes }),
                 RecvOut::Report { link, bytes } => out.push(CoreOut::Report { link, bytes }),
@@ -2620,6 +2628,7 @@ impl CallCore {
             self.recv.remove_route(s);
             self.bound_streams.remove(&s);
             self.subscribed.remove(&s);
+            self.caps.remove(&s);
             if truncated {
                 self.bump("av_stream_truncated", out);
             }
@@ -2713,11 +2722,24 @@ impl CallCore {
         self.after_recv(now_ms, routs, out);
     }
 
+    /// Whether the host asked for a frame of this layer. A node that passes a
+    /// stream on takes what its listeners need of it, which may be more than
+    /// its own host shows: the picture where the host asked for the sound
+    /// alone, the whole where it asked for the small one.
+    fn asked_for(&self, f: &ReceivedFrame) -> bool {
+        let cap = self.caps.get(&f.stream);
+        cap.is_none_or(|cap| cap.admits_chunk(f.codec, f.layer))
+    }
+
     /// What the receive stage made of a datagram, or of a chunk of a stream.
     fn after_recv(&mut self, now_ms: u64, routs: Vec<RecvOut>, out: &mut Vec<CoreOut>) {
         for o in routs {
             match o {
                 RecvOut::Deliver(f) => {
+                    if !self.asked_for(&f) {
+                        self.bump("call_frame_not_asked", out);
+                        continue;
+                    }
                     if !std::mem::replace(&mut self.heard, true) {
                         out.push(CoreOut::Event(CallEvent::FirstFrame {
                             stream: f.stream,
@@ -3543,6 +3565,10 @@ impl CallCore {
             HostCmd::Media { stream, frame } => self.push_media(now_ms, stream, frame, out),
             HostCmd::Subscribe { stream, cap } => {
                 self.subscribed.insert(stream);
+                match cap {
+                    Some(cap) => self.caps.insert(stream, cap),
+                    None => self.caps.remove(&stream),
+                };
                 self.refresh_routes();
                 self.feed_tree(now_ms, TreeIn::Shown { stream, on: true }, out);
                 self.feed_tree(now_ms, TreeIn::Layers { stream, cap }, out);
@@ -3559,6 +3585,7 @@ impl CallCore {
             }
             HostCmd::Unsubscribe { stream } => {
                 self.subscribed.remove(&stream);
+                self.caps.remove(&stream);
                 self.refresh_routes();
                 // The parents are told, and stop sending it, unless somebody
                 // takes the stream from this node.

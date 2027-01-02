@@ -152,6 +152,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_events_shed` | `src/call/api.rs` |
 | `call_failover` | `src/call/api.rs` |
 | `call_frame_no_call` | `src/mesh/wire/call.rs` |
+| `call_frame_not_asked` | `src/call/core.rs` |
 | `call_frame_too_large` | `src/call/send.rs` |
 | `call_frame_unknown_link` | `src/mesh/wire/call.rs` |
 | `call_frames_delivered` | `src/call/recv.rs` |
@@ -1298,4 +1299,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1289 tokens.
+1290 tokens.
