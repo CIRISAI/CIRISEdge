@@ -2311,12 +2311,11 @@ fn counted(r: &Room, i: usize, label: &str) -> usize {
         .count()
 }
 
-/// The members P sends its own stream to as a primary.
+/// The members P sends its own stream to, as a primary or as a standby: a
+/// standby is sent the base layer, and this stream has no other.
 fn copies(r: &Room) -> Vec<MemberIx> {
     let of = r.nodes[0].own_children().into_iter();
-    of.filter(|(_, role)| *role == Role::Primary)
-        .map(|(m, _)| m)
-        .collect()
+    of.map(|(m, _)| m).collect()
 }
 
 /// How many chunks of `stream` each of the five around P is handed in `ms`.
