@@ -295,12 +295,58 @@ What that does not do:
   two copies fit the phone's line: it sent to two, let two more in as standbys after two clean
   seconds, the line filled, and it gave three up within the second (the same run with
   `PICTURE=700`; CIRISEdge#1329). Every viewer was handed a picture in every second of that run
-  too.
+  too. Asking a standby for the sound alone was tried and is not merged: it halves what the
+  viewers of a large call are sent, and in this run it was worse than today, because a standby
+  that carries nothing was still let in at the price of a copy and nothing on the line tested
+  that; the measurements are on the issue.
 - On a line of 220 kbit/s the call tells the host after 12 s to send voice alone, as 47 does where
   less than 100 kbit/s is left for sound and picture. Of what such a line carries, each datagram's
   framing, seals, signatures and chunk headers leave the picture less than half. That rule is
   unchanged.
 - What the pacer throws away is still not told to the call (CIRISEdge#1330).
+
+What a relay that stops did to the phone's stream, and what was built for it (CIRISEdge#1332):
+
+- The phone sends one copy, so every path to its stream runs through one member. Where that member
+  stopped as a device does that loses its power, with its links up and nobody told, nobody was
+  handed a picture again for as long as the links stayed up (at the tree, for the 60 s that were
+  watched). A member left a sender's books when it unsubscribed, when its link closed or when the
+  uplink was short, and none of these happened: the phone went on sending its one copy and refused
+  everybody else. And a viewer reads a stream of which nothing arrives on any path as one with
+  nothing to say, which is right for a muted microphone and was wrong here.
+- A sender's leg knows when its far end last reported. One that did report and has said nothing
+  for five seconds is told to the call, which gives that member up on every stream (`alm_child_silent`)
+  and lets the next one in.
+- A viewer that gets nothing asks its source again. A source that lives answers, with the same
+  admit or with a no. One that has not answered three seconds later is gone, its link up or not.
+- A standby that stopped offering is not asked to take over, and is not kept. Two of 100 viewers
+  asked the relay that had stopped to take over, every 3.25 s, to the end of a run.
+- A publisher without a primary child lets one in whatever its room says. Where the line taught
+  the ceiling, that member now takes the room of a standby that no longer fits. Without it, a
+  member that held a standby on the phone and another that joined a tick later were both let in,
+  and the phone sent two copies for a second and a half: two seconds after the second in which the
+  phone let somebody in again 72 of 100 viewers were handed a picture, where 95 are when one is
+  let in. With it 84 are.
+
+With whole call nodes, in eight runs of 45 s that stop the relay at the 6th, 9th, 12th, 15th, 18th,
+20th, 24th and 28th second: no viewer is handed a picture for five or six seconds; the phone gives
+the relay up about five seconds after it stopped; and every one of the 99 viewers that live is
+handed a picture in every second from 9 to 11 s after the stop. After the stop the phone sends to
+nobody in one second at most and to two members in one second at most. The run that stops the
+relay at the twelfth second is a test beside the release's call.
+
+What that does not do:
+
+- The five or six seconds are the time a sender takes to read silence, and the phone's line carries
+  no second copy that could bridge them.
+- A far end that has never reported is not read as silent. A node before 47.9.0 never reports, so
+  a relay of that age that stops is left by its viewers and still sent to by its publisher until
+  its link closes.
+- In three of the eight runs one viewer alone is handed the picture for two or three seconds. The
+  member the phone let in took the stream as a standby, for it still held a source behind the
+  relay that had stopped, and passed it on once it was made the primary, 1.25 to 2 s later.
+- The runs stop one member. Two that stop one after the other within the seconds of the hand-over
+  were not run.
 
 What is left for the two calls: both over the mesh and between devices (being let in takes a real
 group, 8.5); and a standby parent, which sends a viewer of the small picture a second copy of all

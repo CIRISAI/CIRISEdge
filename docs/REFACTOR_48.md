@@ -60,6 +60,18 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
     second (the same run with `PICTURE=700`; CIRISEdge#1329). What the pacer throws away is still not told to the
     call (CIRISEdge#1330). And on a line of 220 kbit/s the call tells the host after 12 s to send voice alone, as 47
     does where less than 100 kbit/s is left for sound and picture; that rule is unchanged.
+
+    The one member the phone sends to may stop, as a device does that loses its power: its links stay up and nobody
+    is told. Every path to the stream runs through it. Before, nobody was handed a picture again for as long as those
+    links stayed up: the phone went on sending its one copy to it and refused everybody else, and the viewers read a
+    stream of which nothing arrives on any path as one with nothing to say (CIRISEdge#1332). Now the phone's sender
+    reads that far end as silent and the call gives the member up after five seconds; a viewer that asks its source
+    again and gets no answer leaves it; a standby that stopped offering is not asked to take over; and a member the
+    phone lets in because it has none takes the room of a standby. With whole nodes, the relay stopped at the 6th,
+    9th, 12th, 15th, 18th, 20th, 24th or 28th second: no viewer is handed a picture for five or six seconds, and every
+    viewer that lives is handed one in every second from 9 to 11 seconds after the stop. The run that stops it at the
+    twelfth second is a test (`..._comes_back_when_its_relay_stops`). A far end that has never reported, which is a
+    node before 47.9.0, is not read as silent.
   - **Neither has run over the mesh or between devices**, and the two boxes below stay open until they have.
 
   A call of 16 or fewer is on the wire as it was. What stopped the two calls, each by its place in the code, what the
