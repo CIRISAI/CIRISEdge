@@ -84,6 +84,10 @@ pub(super) const PUBLISHER_INITIAL_PROBE: u64 = 2;
 /// G8 — after an uplink-stall verdict, how long nothing widens this node's
 /// rooms (`Admission::hold_probe`).
 pub(super) const STALL_PROBE_HOLD_MS: u64 = 10_000;
+/// How long nothing widens this node's rooms after the far ends last said
+/// its line has no room ([`TreeIn::NoRoom`]): two of the meter's windows, the
+/// clean time a widening waits for anyway.
+pub(super) const NO_ROOM_HOLD_MS: u64 = 2_000;
 /// Row B1b — under a latched stall verdict, how often a member that holds no
 /// commitment here is sent this node's offers (the leg's liveness minimum).
 pub(super) const STALL_NONCHILD_OFFER_MS: u64 = 2_000;
@@ -684,6 +688,9 @@ pub(super) struct AlmState {
     /// What that budget leaves media (bits/s on the wire) while it is in
     /// force: see [`Self::line_verdict`].
     line_bps: Option<f64>,
+    /// Until when nothing widens because the line has no room
+    /// ([`Self::on_no_room`]).
+    no_room_until_ms: u64,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
     /// Test seam: rows DR, STALE and AGE off (the backlog is still read).
@@ -941,6 +948,7 @@ impl AlmState {
             relay_hold: false,
             budget_in_force: false,
             line_bps: None,
+            no_room_until_ms: 0,
             drain: UplinkDrain::default(),
             drain_off_for_test: false,
             pending_out: Vec::new(),
@@ -1128,6 +1136,33 @@ impl AlmState {
         }
         self.line_bps = line;
         self.cap_at_the_line();
+    }
+
+    /// The far ends say this node's line has no room. In a call of more than
+    /// one cell nothing widens then, and not for [`NO_ROOM_HOLD_MS`] after:
+    /// the probe of a publisher that nothing has measured doubles after two
+    /// clean windows, and a window is clean for the tree's own meter while a
+    /// queue already stands on the line. Before a budget was in force, a
+    /// phone whose line carried one copy was at four in its third second.
+    ///
+    /// It takes nothing back: what was admitted stays until a verdict.
+    pub(super) fn on_no_room(&mut self) {
+        if !many_cells(self.members.len()) {
+            return;
+        }
+        let now = self.now_ms();
+        if now >= self.no_room_until_ms {
+            self.label(super::labels::ALM_NO_ROOM);
+        }
+        let until = now.saturating_add(NO_ROOM_HOLD_MS);
+        self.no_room_until_ms = until;
+        self.own.hold_probe(until);
+        for (a, _) in self.shares.values_mut() {
+            a.hold_probe(until);
+        }
+        for a in self.relays.values_mut() {
+            a.hold_probe(until);
+        }
     }
 
     /// Every admission on this uplink commits no more than the line carries
@@ -1870,6 +1905,7 @@ impl AlmState {
             relay_hold: _,
             budget_in_force: _,
             line_bps: _,
+            no_room_until_ms: _,
             drain: _,
             drain_off_for_test: _,
             estimate_age_ms: _,
@@ -4080,6 +4116,9 @@ pub enum TreeIn<'a> {
         /// The reading.
         ms: f64,
     },
+    /// The far ends of this node's links say its line has no room now: a
+    /// queue stands on it, or it loses. Given while that is so.
+    NoRoom,
     /// The node budget's reading: its rate (`None`: no budget in force),
     /// the media rate it leaves, whether the stall verdict holds, the
     /// uplink's egress-queue age (`None`: nothing queued) and how old the
@@ -4426,6 +4465,7 @@ impl RoomTree {
             TreeIn::EgressDropped { bytes } => self.st.on_dropped(bytes),
             TreeIn::EgressDelivered { bytes } => self.st.on_delivered(bytes),
             TreeIn::OwnStream { stream } => self.st.add_published(stream),
+            TreeIn::NoRoom => self.st.on_no_room(),
             TreeIn::OwnEnd { stream } => self.st.remove_own_stream(stream),
             TreeIn::OwnChunk {
                 stream,

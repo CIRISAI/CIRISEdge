@@ -2558,6 +2558,11 @@ impl CallCore {
 
     fn on_tick(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
         if self.tree.poll_timeout().is_some_and(|t| now_ms >= t) {
+            // Nobody grows on a line without room: not the picture, and not
+            // the number of its copies.
+            if self.line.is_some_and(|l| !l.has_room()) {
+                self.feed_tree(now_ms, TreeIn::NoRoom, out);
+            }
             self.feed_tree(now_ms, TreeIn::Tick, out);
         }
         if self.withheld_since.is_some() && !self.tree.withholds_own_publishing() {

@@ -95,6 +95,10 @@ pub const ALM_LINK_WANTED: &str = "alm_link_wanted";
 /// became the most this node commits of its uplink. Counted when it begins.
 pub const ALM_LINE_BOUND: &str = "alm_line_bound";
 
+/// Count: the far ends said this node's line has no room, and in a call of
+/// more than one cell nothing widens its rooms. Counted when it begins.
+pub const ALM_NO_ROOM: &str = "alm_no_room";
+
 /// G8 — this node's uplink stalled: its legs' Channels held messages
 /// unproved past `UPLINK_STALL_MS` on two legs or more. Counted on the rise.
 pub const ALM_UPLINK_STALL: &str = "alm_uplink_stall";

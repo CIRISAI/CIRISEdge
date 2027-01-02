@@ -72,6 +72,8 @@ pub(super) struct Room {
     pub late: BTreeMap<usize, u64>,
     /// Members whose cap lifted: their budget stays in force, no stall.
     pub budget_only: BTreeSet<usize>,
+    /// Members whose line has no room, as the far ends of their links say.
+    pub full_lines: BTreeSet<usize>,
     /// Members whose budget is in force and leaves media so much (bits/s),
     /// with no stall and nothing standing in a queue: a pacer that holds
     /// what the node sends to what its line carries.
@@ -141,6 +143,7 @@ impl Room {
             capped: BTreeSet::new(),
             late: BTreeMap::new(),
             budget_only: BTreeSet::new(),
+            full_lines: BTreeSet::new(),
             line: BTreeMap::new(),
             sent: Vec::new(),
             wants: Vec::new(),
@@ -418,6 +421,9 @@ impl Room {
                         },
                     );
                 }
+            }
+            if self.full_lines.contains(&i) {
+                self.event(i, TreeIn::NoRoom);
             }
             self.event(i, TreeIn::Tick);
         }
@@ -2441,4 +2447,54 @@ fn a_relay_on_a_narrow_line_passes_on_as_many_copies_as_it_carries() {
         handed.iter().all(|n| *n >= 80),
         "all three are handed it: {handed:?}"
     );
+}
+
+/// **Nothing widens on a line without room.** A call of 20, and nothing has
+/// measured P's line. P starts with two copies and its probe widens while
+/// the windows are clean: with no word of the line it sends to all five from
+/// the 13th second. Where the far ends say from the first second on that the
+/// line has no room, P stays at two for as long as they say so, here to the
+/// 20th second, and widens once they stop. No budget is in force in this run
+/// and nothing is shed.
+///
+/// Would catch: a phone whose line carried one copy and that was at four in
+/// its third second, a second before its budget knew the line (measured
+/// with whole call nodes).
+#[test]
+fn nothing_widens_on_a_line_without_room() {
+    // With no word of the line.
+    let (mut r, sp) = six_around_a_publisher(20);
+    r.run(13_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5, "with no word of the line");
+
+    let (mut r, sp) = six_around_a_publisher(20);
+    r.run(1_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 2, "the start: {:?}", copies(&r));
+    r.full_lines.insert(0);
+    for _ in 0..19 {
+        r.run(1_000, &[(0, sp)]);
+        assert_eq!(copies(&r).len(), 2, "no wider at {} ms", r.now);
+    }
+    r.full_lines.remove(&0);
+    r.run(20_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5, "with room again: {:?}", copies(&r));
+}
+
+/// **In a call of one cell the probe widens as it did.** The same six, and
+/// the call is those six; the far ends say P's line has no room. P sends to
+/// two in the first second, to three in the second and to all five from the
+/// 13th, as with no word of the line.
+///
+/// Would catch: the rule for a large call applied to a call of 16 or fewer,
+/// where P would send to one in the first second and to two until the 12th.
+#[test]
+fn a_line_without_room_holds_nothing_in_a_call_of_one_cell() {
+    let (mut r, sp) = six_around_a_publisher(6);
+    r.full_lines.insert(0);
+    r.run(1_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 2, "as before: {:?}", copies(&r));
+    r.run(1_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 3, "as before: {:?}", copies(&r));
+    r.run(11_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5, "as before: {:?}", copies(&r));
 }

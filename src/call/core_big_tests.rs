@@ -311,6 +311,60 @@ fn the_binding_of_a_new_key_reaches_a_member_with_no_link_to_the_publisher() {
     assert_eq!(sent_kind(&n, 1, 2, BINDING), 2);
 }
 
+/// The call tells its tree when the far ends say its own line has no room,
+/// and the tree counts when that begins. A call of 17: a queue of 100 ms
+/// stands on node 0's line. It is counted once while that lasts, not again
+/// while the line has room, and again when the next one begins. Node 1 heard
+/// nothing of its own line and counts nothing; and in a call of one cell the
+/// same reading holds nothing and is not counted.
+///
+/// Would catch: a core that keeps the reading for the encoder's target and
+/// does not hand it to the tree, whose probe then widens on a full line.
+#[test]
+fn a_line_without_room_is_told_to_the_tree() {
+    use crate::mesh::budget::LineReading;
+    let full = LineReading {
+        queue_ms: 100,
+        now_ms: 100,
+        ..LineReading::default()
+    };
+    let clear = LineReading::default();
+    // What the tree counted, as the driver is handed it.
+    let held = |n: &Net, node: usize| {
+        let counts = &n.nodes[node].counts;
+        counts.get("alm_no_room").copied().unwrap_or(0)
+    };
+    assert!(!full.has_room() && clear.has_room());
+
+    let mut n = large_call(&[(0, 1)]);
+    let told = |n: &mut Net, line: &LineReading| {
+        let now = n.now;
+        n.nodes[0].core.on_line(now, Some(line));
+    };
+    assert_eq!(held(&n, 0), 0);
+    told(&mut n, &full);
+    n.run(5_000);
+    assert_eq!(held(&n, 0), 1, "once while it lasts");
+    told(&mut n, &clear);
+    n.run(5_000);
+    assert_eq!(held(&n, 0), 1, "not while it has room");
+    told(&mut n, &full);
+    n.run(1_000);
+    assert_eq!(held(&n, 0), 2, "the next one");
+    assert_eq!(held(&n, 1), 0);
+
+    let names: Vec<String> = (0..4).map(name_of).collect();
+    let listed: Vec<(&str, u8)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), u8::try_from(i + 1).unwrap()))
+        .collect();
+    let mut n = full_mesh(&listed);
+    told(&mut n, &full);
+    n.run(5_000);
+    assert_eq!(held(&n, 0), 0, "a call of one cell");
+}
+
 /// A call of one cell says bindings as it always did: whole, to every link,
 /// and no message of the two new kinds, which a node up to 47.11.2 does not
 /// know.
