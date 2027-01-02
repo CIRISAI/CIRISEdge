@@ -1589,7 +1589,7 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 #[tokio::test(start_paused = true)]
 #[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
 async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_one_copy() {
-    phones_stream(None).await;
+    phones_stream(PhoneRun::default()).await;
 }
 
 /// **The phone's one relay stops, and the stream comes back.** The same call
@@ -1616,16 +1616,57 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
 #[tokio::test(start_paused = true)]
 #[ignore = "the phone's stream with its relay stopped (CIRISEdge#1332): slow, run with --ignored"]
 async fn one_phones_stream_over_the_nodes_wire_comes_back_when_its_relay_stops() {
-    phones_stream(Some(12)).await;
+    let stop = Some(12);
+    phones_stream(PhoneRun {
+        stop,
+        ..PhoneRun::default()
+    })
+    .await;
+}
+
+/// The phone's stream with the sound a live stream has: one stream with a
+/// picture and a sound frame of 60 bytes every 20 ms, as a host publishes a
+/// camera with a microphone, and the encoder leaves the sound's 24 kbit/s out
+/// of what it is told when it sizes a picture. The phone's line is 400 kbit/s.
+///
+/// The run holds what the run without sound holds, and that the phone is
+/// never told less than the least target with a picture in it, and that from
+/// the sixth second every viewer is handed at least nine in ten of each
+/// second's sound.
+///
+/// On the 300 kbit/s line of the run without sound this one does not hold:
+/// a sound frame is a chunk of its own, 60 bytes of sound go out as 313 on
+/// the line, and the phone is told the voice alone for seven of its thirty
+/// seconds (CIRISEdge#1333). `LINE=300` shows it.
+#[tokio::test(start_paused = true)]
+#[ignore = "the phone's stream with sound (CIRISEdge#1333): slow, run with --ignored"]
+async fn one_phones_stream_with_sound_over_the_nodes_wire_reaches_a_hundred_viewers() {
+    let run = PhoneRun {
+        sound_ms: 20,
+        line_kbps: 400,
+        ..PhoneRun::default()
+    };
+    phones_stream(run).await;
+}
+
+/// What a run of the phone's stream is given.
+#[derive(Clone, Copy, Default)]
+struct PhoneRun {
+    /// The second at which the member the phone sends the most to stops.
+    stop: Option<u32>,
+    /// A sound frame on the phone's stream every so many ms, 3 bytes for each
+    /// (24 kbit/s); 0 is a picture and no sound.
+    sound_ms: u64,
+    /// The phone's line in kbit/s; 0 is the 300 of the release's run.
+    line_kbps: u64,
 }
 
 /// How long after the relay stopped every viewer that lives is handed a
 /// picture in every second again.
 const BACK_AFTER_S: usize = 12;
 
-/// The phone's stream with whole nodes. `stop`: the second at which the
-/// member the phone sends the most to stops.
-async fn phones_stream(stop: Option<u32>) {
+/// The phone's stream with whole nodes.
+async fn phones_stream(run: PhoneRun) {
     // When, what it had counted, the legs it sent to, what stood on its line
     // (for good, and now), and what its budget left media (kbit/s).
     type Change = (u64, Vec<u64>, Vec<usize>, Option<(u64, u64)>, Option<u64>);
@@ -1639,6 +1680,8 @@ async fn phones_stream(stop: Option<u32>) {
     const LINE_BPS: u64 = 300_000;
     const BEST: u64 = crate::call::fair::LEAST_TARGET_BPS / 8 / 14;
     const LAST: u32 = 42;
+    // The sound of a stream that has one, bit/s.
+    const SOUND_BPS: u64 = 24_000;
     // `LOG=ciris_edge::alm_decision=debug` writes every tree's decisions.
     if let Ok(filter) = std::env::var("LOG") {
         let log = tracing_subscriber::fmt().with_env_filter(filter);
@@ -1651,14 +1694,28 @@ async fn phones_stream(stop: Option<u32>) {
         let v = std::env::var(name).ok();
         v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(or)
     };
-    let line_bps = 1_000 * from_env("LINE", LINE_BPS / 1_000);
+    let line = if run.line_kbps == 0 {
+        LINE_BPS / 1_000
+    } else {
+        run.line_kbps
+    };
+    let line_bps = 1_000 * from_env("LINE", line);
     let largest = from_env("PICTURE", BEST);
     // `STOP=20` stops the member the phone sends the most to at another
     // second, for a measurement. The member that stopped is not counted as a
     // viewer.
-    let stop_at = u32::try_from(from_env("STOP", u64::MAX)).ok().or(stop);
+    let stop_at = u32::try_from(from_env("STOP", u64::MAX)).ok().or(run.stop);
     // `SECONDS=45` makes the run longer, for a measurement.
     let pictures = 14 * u32::try_from(from_env("SECONDS", 30)).unwrap_or(30);
+    // `SOUND=60`: a sound frame every 60 ms on the phone's stream, for a
+    // measurement; it is 24 kbit/s of sound whatever the frame. It is one
+    // stream with picture and sound, as a host publishes a camera with a
+    // microphone.
+    let sound_ms = from_env("SOUND", run.sound_ms);
+    let with_sound = sound_ms > 0;
+    // What the least target with a picture in it leaves a picture beside the
+    // sound, in bytes.
+    let least = (crate::call::fair::LEAST_TARGET_BPS - SOUND_BPS) / 8 / 14;
     let mut stopped: Option<usize> = None;
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
@@ -1677,10 +1734,16 @@ async fn phones_stream(stop: Option<u32>) {
     // Each host counts the pictures it is handed, and keeps when the first
     // of them was sent.
     let heard: Heard = Arc::new(Mutex::new(vec![(0, None); N]));
+    // The sound frames each host is handed.
+    let sounds: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(vec![0; N]));
     for (i, n) in w.nodes.iter().enumerate() {
-        let (wire, heard) = (n.wire.clone(), Arc::clone(&heard));
+        let (wire, heard, sounds) = (n.wire.clone(), Arc::clone(&heard), Arc::clone(&sounds));
         tokio::spawn(async move {
             while let Some(f) = wire.next_call_frame().await {
+                if f.codec == CodecClass::Opaque {
+                    lock(&sounds)[i] += 1;
+                    continue;
+                }
                 let mut h = lock(&heard);
                 h[i].0 += 1;
                 h[i].1.get_or_insert(f.source_ms);
@@ -1689,15 +1752,31 @@ async fn phones_stream(stop: Option<u32>) {
     }
     let phone = &w.nodes[PHONE];
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let codecs = if with_sound {
+        CodecMap::new([CodecToken::Av1, CodecToken::Opus])
+    } else {
+        CodecMap::new([CodecToken::Av1])
+    };
     let stream = phone
         .wire
-        .publish_track(
-            CodecMap::new([CodecToken::Av1]).unwrap(),
-            Framing::Fragments,
-            StreamKind::Media,
-        )
+        .publish_track(codecs.unwrap(), Framing::Fragments, StreamKind::Media)
         .await
         .unwrap();
+    if with_sound {
+        let (wire, clock) = (phone.wire.clone(), Arc::clone(&phone.clock));
+        tokio::spawn(async move {
+            loop {
+                let frame = MediaFrame {
+                    codec: CodecClass::Opaque,
+                    layer: Layer::BASE,
+                    bytes: vec![0x5A; usize::try_from(3 * sound_ms).unwrap_or(60)],
+                    capture_ms: clock.now_ms(),
+                };
+                let _ = wire.push_media(stream, frame);
+                tokio::time::sleep(Duration::from_millis(sound_ms)).await;
+            }
+        });
+    }
     // The phone's encoder does as it is told, as a phone's does: a picture is
     // as large as the target the call names leaves for 14 of them a second, and
     // never larger than its camera's best.
@@ -1752,6 +1831,11 @@ async fn phones_stream(stop: Option<u32>) {
     // The target the call named, kbit/s: none before the first.
     let mut targets: Vec<Option<u64>> = Vec::new();
     let mut seeing: Vec<usize> = Vec::new();
+    // Of the sound: how many viewers were handed at least nine in ten of a
+    // second's frames, and how many any.
+    let most_of = 900 / sound_ms.max(1);
+    let mut hearing: Vec<(usize, usize)> = Vec::new();
+    let mut sound_second = lock(&sounds).clone();
     let mut before = counts();
     let mut second = counts();
     // Each change at the phone's tree, and of the legs it sent to in the
@@ -1804,7 +1888,10 @@ async fn phones_stream(stop: Option<u32>) {
             ));
         }
         let told = target.load(Ordering::Relaxed);
-        let len = usize::try_from((told / 8 / 14).clamp(100, largest)).unwrap();
+        // The target is for sound and picture together: what the sound takes
+        // is not the picture's.
+        let left = told.saturating_sub(if with_sound { SOUND_BPS } else { 0 });
+        let len = usize::try_from((left / 8 / 14).clamp(100, largest)).unwrap();
         phone
             .wire
             .push_media(
@@ -1826,6 +1913,13 @@ async fn phones_stream(stop: Option<u32>) {
             let now = counts();
             seeing.push((1..N).filter(|i| now[*i] > second[*i]).count());
             second = now;
+            let now = lock(&sounds).clone();
+            let got = |i: usize| now[i] - sound_second[i];
+            hearing.push((
+                (1..N).filter(|i| got(*i) >= most_of).count(),
+                (1..N).filter(|i| got(*i) > 0).count(),
+            ));
+            sound_second = now;
             queued.push(w.net.uplink_wait_ms(phone.hash));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s
             far_ends.push(phone.wire.line().map(|l| {
@@ -1872,6 +1966,12 @@ async fn phones_stream(stop: Option<u32>) {
         "the phone's tree at each change (ms from the start, {watched:?}, the legs it sent to, what stood on its \
          line for good and now, what its budget left media): {changes:?}"
     );
+    if with_sound {
+        println!(
+            "with sound, a frame every {sound_ms} ms: in each second (viewers handed at least {most_of} sound \
+             frames, viewers handed any) {hearing:?}"
+        );
+    }
     println!(
         "the phone's pacer, each second (rate and media kbit/s, chunks of pictures waiting, thrown away as old, \
          as too many): {paced:?}; the phone's node counted {node_said:?}; its datagrams: {:?}",
@@ -1902,12 +2002,37 @@ async fn phones_stream(stop: Option<u32>) {
         never <= 2,
         "the phone sent to nobody in {never} seconds: {copies:?}"
     );
-    assert!(
-        sizes
+    if with_sound {
+        // The encoder leaves the sound out of what it is told, so a picture
+        // is smaller than the camera's best at the least target. Smaller than
+        // that is less than the least target: the voice alone.
+        let floor = least.min(largest);
+        assert!(
+            sizes
+                .iter()
+                .all(|s| u64::try_from(*s).is_ok_and(|s| s >= floor)),
+            "the phone was told less than the least target with a picture in it: {sizes:?}"
+        );
+        let thin: Vec<(usize, (usize, usize))> = hearing
             .iter()
-            .all(|s| u64::try_from(*s).ok() == Some(largest)),
-        "the phone was told to make its picture smaller: {sizes:?}"
-    );
+            .copied()
+            .enumerate()
+            .skip(5)
+            .filter(|(_, (most, _))| *most < N - 1)
+            .collect();
+        assert!(
+            thin.is_empty(),
+            "from the sixth second not every viewer was handed {most_of} sound frames in every second \
+             (second, (viewers that were, viewers handed any)): {thin:?}"
+        );
+    } else {
+        assert!(
+            sizes
+                .iter()
+                .all(|s| u64::try_from(*s).ok() == Some(largest)),
+            "the phone was told to make its picture smaller: {sizes:?}"
+        );
+    }
     let Some(at) = stop_at.and_then(|s| usize::try_from(s).ok()) else {
         return;
     };
