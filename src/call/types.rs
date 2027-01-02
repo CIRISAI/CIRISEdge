@@ -128,6 +128,10 @@ impl Layer {
 
 /// The most of a stream a receiver takes, per axis. A chunk passes when each of
 /// its axes is within the cap.
+///
+/// A person's sound and camera are one stream, so a receiver that wants the
+/// sound alone cannot leave the stream: it says [`Self::SOUND_ONLY`], and is
+/// sent the chunks of no picture codec and nothing else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LayerPolicy {
     /// The highest spatial layer taken.
@@ -136,6 +140,9 @@ pub struct LayerPolicy {
     pub max_temporal: u8,
     /// The highest quality layer taken.
     pub max_quality: u8,
+    /// No picture at all, not the base layer either: the three axes say
+    /// nothing then. Use [`Self::SOUND_ONLY`].
+    pub no_picture: bool,
 }
 
 impl LayerPolicy {
@@ -144,6 +151,17 @@ impl LayerPolicy {
         max_spatial: 0,
         max_temporal: 0,
         max_quality: 0,
+        no_picture: false,
+    };
+
+    /// No picture: the sound of a stream and nothing else. It is less than
+    /// every other cap. Only a sender of a build that knows it obeys it; any
+    /// other is asked for the base cell.
+    pub const SOUND_ONLY: LayerPolicy = LayerPolicy {
+        max_spatial: 0,
+        max_temporal: 0,
+        max_quality: 0,
+        no_picture: true,
     };
 
     /// Every layer. On the wire this is 0xFF on each axis.
@@ -151,17 +169,31 @@ impl LayerPolicy {
         max_spatial: u8::MAX,
         max_temporal: u8::MAX,
         max_quality: u8::MAX,
+        no_picture: false,
     };
 
-    /// Whether `layer` is within the cap on every axis.
+    /// A cap of these three axes.
+    #[must_use]
+    pub const fn upto(max_spatial: u8, max_temporal: u8, max_quality: u8) -> Self {
+        Self {
+            max_spatial,
+            max_temporal,
+            max_quality,
+            no_picture: false,
+        }
+    }
+
+    /// Whether a picture's `layer` is within the cap on every axis. No layer
+    /// is within [`Self::SOUND_ONLY`].
     pub const fn admits(self, layer: Layer) -> bool {
-        layer.spatial <= self.max_spatial
+        !self.no_picture
+            && layer.spatial <= self.max_spatial
             && layer.temporal <= self.max_temporal
             && layer.quality <= self.max_quality
     }
 
     /// The least cap that admits whatever `self` or `other` admits: the greater
-    /// on each axis.
+    /// on each axis, and the other one where one of them takes no picture.
     #[must_use]
     pub const fn join(self, other: Self) -> Self {
         const fn most(a: u8, b: u8) -> u8 {
@@ -171,10 +203,17 @@ impl LayerPolicy {
                 b
             }
         }
+        if self.no_picture {
+            return other;
+        }
+        if other.no_picture {
+            return self;
+        }
         Self {
             max_spatial: most(self.max_spatial, other.max_spatial),
             max_temporal: most(self.max_temporal, other.max_temporal),
             max_quality: most(self.max_quality, other.max_quality),
+            no_picture: false,
         }
     }
 
@@ -262,12 +301,43 @@ mod tests {
         assert!(!CodecClass::Opaque.allows(l(0, 1, 0)));
     }
 
+    /// Would catch: "no picture" letting the base layer through, which is all
+    /// an app that sends one size sends; sound held back with the picture; and
+    /// a relay that joins "no picture" with a listener's cap and asks for less
+    /// than that listener shows, or for more than anybody does.
+    #[test]
+    fn sound_only_admits_no_picture_and_is_less_than_every_cap() {
+        let none = LayerPolicy::SOUND_ONLY;
+        assert!(!none.admits(Layer::BASE));
+        for codec in [CodecClass::Svc, CodecClass::TemporalLayered] {
+            assert!(!none.admits_chunk(codec, Layer::BASE));
+        }
+        assert!(none.admits_chunk(CodecClass::Opaque, Layer::BASE));
+        let small = LayerPolicy::upto(0, 1, 0);
+        for cap in [LayerPolicy::BLINKING_DOT, small, LayerPolicy::UNCAPPED] {
+            assert_eq!(none.join(cap), cap);
+            assert_eq!(cap.join(none), cap);
+        }
+        assert_eq!(none.join(none), none);
+        assert_ne!(none, LayerPolicy::BLINKING_DOT);
+        assert_eq!(
+            small,
+            LayerPolicy {
+                max_spatial: 0,
+                max_temporal: 1,
+                max_quality: 0,
+                no_picture: false,
+            }
+        );
+    }
+
     #[test]
     fn a_layer_cap_admits_within_every_axis_and_an_opaque_chunk_always() {
         let cap = LayerPolicy {
             max_spatial: 1,
             max_temporal: 2,
             max_quality: 0,
+            no_picture: false,
         };
         assert!(cap.admits(Layer {
             spatial: 1,

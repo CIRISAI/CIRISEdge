@@ -42,7 +42,7 @@ use std::time::Duration;
 use super::msg::{
     self, CallFrame, CallFrameOwned, Offer as WireOffer, Refuse, Shed, StampFields, Subscribe,
     MAX_ANCESTORS, MAX_ANCESTORS_47, OFFER_FORWARDING, OFFER_RELAYS, STAMP_LEN,
-    SUBSCRIBE_FORWARD_CAPABLE,
+    SUBSCRIBE_FORWARD_CAPABLE, SUBSCRIBE_NO_PICTURE,
 };
 use super::rxmove::{self, LatencyFloor, Reading};
 use super::selector::OFFER_IS_LIFE_MS;
@@ -203,14 +203,20 @@ fn frame(h: &Hashes, stream: StreamId, msg: &ControlMsg<MemberIx>) -> CallFrameO
     match msg {
         ControlMsg::Subscribe(r) => {
             let l = r.layers.unwrap_or(LayerPolicy::UNCAPPED);
+            let forward = if r.forward_capable {
+                SUBSCRIBE_FORWARD_CAPABLE
+            } else {
+                0
+            };
+            let no_picture = if l.no_picture {
+                SUBSCRIBE_NO_PICTURE
+            } else {
+                0
+            };
             CallFrameOwned::Subscribe(Subscribe {
                 stream,
                 role: r.role,
-                flags: if r.forward_capable {
-                    SUBSCRIBE_FORWARD_CAPABLE
-                } else {
-                    0
-                },
+                flags: forward | no_picture,
                 max_spatial: l.max_spatial,
                 max_temporal: l.max_temporal,
                 max_quality: l.max_quality,
@@ -259,10 +265,10 @@ fn unframe(
 ) -> Option<(StreamId, ControlMsg<MemberIx>)> {
     Some(match f {
         CallFrame::Subscribe(s) => {
-            let l = LayerPolicy {
-                max_spatial: s.max_spatial,
-                max_temporal: s.max_temporal,
-                max_quality: s.max_quality,
+            let l = if s.flags & SUBSCRIBE_NO_PICTURE != 0 {
+                LayerPolicy::SOUND_ONLY
+            } else {
+                LayerPolicy::upto(s.max_spatial, s.max_temporal, s.max_quality)
             };
             (
                 s.stream,
@@ -2499,14 +2505,19 @@ impl AlmState {
             for (child, role) in adm.forwarding_to() {
                 let cap = match role {
                     Role::Primary => self.cap_of(stream, child)?,
-                    Role::Standby => LayerPolicy::BLINKING_DOT,
+                    // A standby is sent the base layer, and none of it where
+                    // it said that it takes no picture.
+                    Role::Standby => match self.cap_of(stream, child) {
+                        Some(c) if c.no_picture => LayerPolicy::SOUND_ONLY,
+                        _ => LayerPolicy::BLINKING_DOT,
+                    },
                 };
                 most = Some(most.map_or(cap, |m| m.join(cap)));
             }
         }
         // Nobody needs it: the parents are being left ([`Self::needed`]), and
         // a SUBSCRIBE that still goes out asks for the least there is.
-        let most = most.unwrap_or(LayerPolicy::BLINKING_DOT);
+        let most = most.unwrap_or(LayerPolicy::SOUND_ONLY);
         (most != LayerPolicy::UNCAPPED).then_some(most)
     }
 
@@ -2522,6 +2533,15 @@ impl AlmState {
     ) -> CallFrameOwned {
         let layers = self.upstream_ask(stream);
         self.asked.insert((stream, parent), layers);
+        // "No picture" is a flag that a node up to 47.11.2 refuses the whole
+        // SUBSCRIBE for. Such a parent is asked for the least it knows, the
+        // base cell; it sends every layer in any case.
+        let said = match layers {
+            Some(l) if l.no_picture && !self.asks_whole.contains(&parent) => {
+                Some(LayerPolicy::BLINKING_DOT)
+            }
+            other => other,
+        };
         frame(
             &self.hashes,
             stream,
@@ -2529,7 +2549,7 @@ impl AlmState {
                 subscriber: self.me,
                 role,
                 forward_capable: self.relay_capable,
-                layers,
+                layers: said,
             }),
         )
     }
@@ -7195,6 +7215,7 @@ mod tests {
             max_spatial: 0,
             max_temporal: 1,
             max_quality: 0,
+            no_picture: false,
         };
         let _ = deliver(
             &mut m.nodes[C],
@@ -7256,6 +7277,7 @@ mod tests {
             max_spatial: 1,
             max_temporal: 0,
             max_quality: 0,
+            no_picture: false,
         };
         let out = m.nodes[C].request_layers(sa, Some(own));
         assert_eq!(out.iter().map(|o| o.to).collect::<Vec<_>>(), [A]);
@@ -7270,6 +7292,7 @@ mod tests {
             max_spatial: 0,
             max_temporal: 2,
             max_quality: 0,
+            no_picture: false,
         };
         let ask = |m: &mut Mesh, cap| {
             let _ = deliver(
@@ -7283,6 +7306,7 @@ mod tests {
             max_spatial: 1,
             max_temporal: 2,
             max_quality: 0,
+            no_picture: false,
         };
         assert_eq!(ask(&mut m, Some(theirs)), Some(both));
         assert_eq!(role(&m), Some(Role::Primary), "the premise: C admitted B");

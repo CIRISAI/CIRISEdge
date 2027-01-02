@@ -327,6 +327,13 @@ pub type AncestorHash = [u8; 16];
 /// SUBSCRIBE `flags` bit 0: the requester can itself forward (it may use the
 /// forwarder reserve).
 pub const SUBSCRIBE_FORWARD_CAPABLE: u8 = 0b0000_0001;
+/// SUBSCRIBE `flags` bit 1: the requester takes no picture of the stream, only
+/// its sound; the three layer bytes say nothing then. A node up to 47.11.2
+/// refuses a SUBSCRIBE with a flag it does not know, so the bit is sent only
+/// to an end whose [`Carries`] said that its asks are whole.
+pub const SUBSCRIBE_NO_PICTURE: u8 = 0b0000_0010;
+/// The flags of a SUBSCRIBE that this build knows.
+const SUBSCRIBE_FLAGS: u8 = SUBSCRIBE_FORWARD_CAPABLE | SUBSCRIBE_NO_PICTURE;
 
 /// OFFER `flags` bit 0: this member offers to relay (policy; the old RELAY
 /// capability bit).
@@ -342,7 +349,8 @@ pub struct Subscribe {
     pub stream: StreamId,
     /// Primary (the full stream) or standby (the warm audio-only copy).
     pub role: Role,
-    /// [`SUBSCRIBE_FORWARD_CAPABLE`] and reserved bits (zero).
+    /// [`SUBSCRIBE_FORWARD_CAPABLE`], [`SUBSCRIBE_NO_PICTURE`] and reserved
+    /// bits (zero).
     pub flags: u8,
     /// The most spatial layer the requester takes (255 with the others: all).
     pub max_spatial: u8,
@@ -569,7 +577,7 @@ fn write_frame(f: &CallFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
             prefix(out, KIND_SUBSCRIBE);
             out.extend_from_slice(&s.stream.0);
             out.push(s.role.code());
-            if s.flags & !SUBSCRIBE_FORWARD_CAPABLE != 0 {
+            if s.flags & !SUBSCRIBE_FLAGS != 0 {
                 return Err(WireError::FieldInvalid { field: "flags" });
             }
             out.push(s.flags);
@@ -1065,7 +1073,7 @@ pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
             let role =
                 Role::from_code(cur.u8()?).ok_or(WireError::FieldInvalid { field: "role" })?;
             let flags = cur.u8()?;
-            if flags & !SUBSCRIBE_FORWARD_CAPABLE != 0 {
+            if flags & !SUBSCRIBE_FLAGS != 0 {
                 return Err(WireError::FieldInvalid { field: "flags" });
             }
             CallFrame::Subscribe(Subscribe {
@@ -1801,7 +1809,7 @@ mod tests {
     fn reserved_flag_bits_and_unknown_role_and_reason_bytes_are_refused() {
         let sub = enc(&all_frames()[1]);
         let flags_at = 2 + 32 + 1;
-        for bit in 1..8u8 {
+        for bit in 2..8u8 {
             let mut b = sub.clone();
             b[flags_at] |= 1 << bit;
             assert_eq!(
@@ -1809,6 +1817,15 @@ mod tests {
                 WireError::FieldInvalid { field: "flags" }
             );
         }
+        // Bit 1 says "no picture" since 48. A node up to 47.11.2 refuses it as
+        // it refuses the others, which is why it is sent to no such node.
+        let mut b = sub.clone();
+        b[flags_at] |= SUBSCRIBE_NO_PICTURE;
+        assert!(matches!(
+            decode(&b),
+            Ok(CallFrame::Subscribe(s)) if s.flags & SUBSCRIBE_NO_PICTURE != 0
+        ));
+        assert_eq!(enc(&decode(&b).unwrap()), b);
         let mut b = sub.clone();
         b[2 + 32] = 2;
         assert_eq!(

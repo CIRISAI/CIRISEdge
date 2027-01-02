@@ -7,5 +7,5 @@
 pub use crate::call::wire::{
     wire_len, AncestorHash, CallFrame, CallFrameOwned, Offer, Refuse, Shed, StampFields, Subscribe,
     MAX_ANCESTORS, MAX_ANCESTORS_47, OFFER_BASE_LEN, OFFER_FORWARDING, OFFER_RELAYS, STAMP_LEN,
-    SUBSCRIBE_FORWARD_CAPABLE,
+    SUBSCRIBE_FORWARD_CAPABLE, SUBSCRIBE_NO_PICTURE,
 };

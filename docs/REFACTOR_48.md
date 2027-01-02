@@ -179,6 +179,14 @@ A 48 node and a 47 node work together. Nothing that a 47 node reads has changed.
   its own parent. An end that did not say so, which is every node up to 47.11.2, is sent all the
   layers as before and counts as needing all of them: its ask covers only its own viewer, and a
   parent that obeyed it would starve whoever takes the stream from it.
+- **"No picture"**, bit 1 of a SUBSCRIBE's flags: the listener takes the sound of the stream and no
+  picture, not the base layer either. A person's sound and camera are one stream, so a listener
+  cannot leave the stream to be rid of the picture, and the least a cap could say was the base layer,
+  which is the whole picture of an app that sends one size. The sender and every relay obey it, and a
+  relay asks its own parent for no picture while nobody behind it takes one. The host says it with
+  `LayerPolicy::SOUND_ONLY`, which is a new field of that type. The bit goes only to an end that said
+  the second bit of `Carries`: a node up to 47.11.2 refuses a SUBSCRIBE with a flag it does not
+  know, so such a parent is asked for the base layer.
 - **`LooksAt`**, call control kind `0x0D`, tells the end a stream comes from that this viewer looks at
   it. It goes on the link's sealed channel to that end and to nobody else.
 - **`Wants`**, call control kind `0x0E`, asks the end that gets it to take a stream, so that the

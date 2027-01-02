@@ -81,6 +81,9 @@ pub(super) struct Room {
     /// How many chunks reached each member, by stream and layer
     /// `(spatial, temporal, quality)`.
     pub got: BTreeMap<(usize, StreamId, (u8, u8, u8)), u64>,
+    /// How many chunks of no picture codec (`CODEC_OPAQUE`) reached each
+    /// member, by stream. They are not counted in `got`.
+    pub got_opaque: BTreeMap<(usize, StreamId), u64>,
 }
 
 impl Room {
@@ -137,6 +140,7 @@ impl Room {
             seq: BTreeMap::new(),
             kinds: BTreeMap::new(),
             got: BTreeMap::new(),
+            got_opaque: BTreeMap::new(),
         }
     }
 
@@ -294,8 +298,12 @@ impl Room {
                     if !self.up(from, to) {
                         continue;
                     }
-                    let cell = (layer.spatial, layer.temporal, layer.quality);
-                    *self.got.entry((to, stream, cell)).or_insert(0) += 1;
+                    if codec == CODEC_OPAQUE {
+                        *self.got_opaque.entry((to, stream)).or_insert(0) += 1;
+                    } else {
+                        let cell = (layer.spatial, layer.temporal, layer.quality);
+                        *self.got.entry((to, stream, cell)).or_insert(0) += 1;
+                    }
                     // The sender's egress meter sees what it sent, and the
                     // link confirms it (a clean path).
                     let mut sink = Vec::new();
@@ -1134,11 +1142,13 @@ fn asks(r: &Room, from: usize, to: usize, stream: StreamId) -> (Option<LayerPoli
         .frames(from, to)
         .into_iter()
         .filter_map(|(_, f)| match f {
-            CallFrameOwned::Subscribe(s) if s.stream == stream => Some(LayerPolicy {
-                max_spatial: s.max_spatial,
-                max_temporal: s.max_temporal,
-                max_quality: s.max_quality,
-            }),
+            CallFrameOwned::Subscribe(s) if s.stream == stream => {
+                Some(if s.flags & super::msg::SUBSCRIBE_NO_PICTURE != 0 {
+                    LayerPolicy::SOUND_ONLY
+                } else {
+                    LayerPolicy::upto(s.max_spatial, s.max_temporal, s.max_quality)
+                })
+            }
             _ => None,
         })
         .collect();
@@ -1239,6 +1249,173 @@ fn a_relay_asks_for_the_most_that_it_and_its_listeners_need() {
     run_layers(&mut r, 5_000, sp);
     assert_eq!(asks(&r, 1, 0, sp), (dot, sent + 3));
     assert_eq!(upper(&r), u, "P sends R nothing above the base layer");
+}
+
+/// As [`run_layers`], with a chunk of sound beside each picture.
+fn run_sound(r: &mut Room, ms: u64, sp: StreamId) -> u64 {
+    let (end, mut sealed) = (r.now + ms, 0);
+    while r.now < end {
+        for _ in 0..4 {
+            r.now += 50;
+            r.chunk_as(0, sp, CODEC_OPAQUE, Layer::BASE);
+            r.chunk_as(0, sp, CODEC_AV1_SVC, Layer::BASE);
+            r.chunk_as(0, sp, CODEC_AV1_SVC, UPPER);
+            sealed += 1;
+        }
+        r.now += 50;
+        r.tick();
+    }
+    sealed
+}
+
+/// The flags and the three layer bytes of the last SUBSCRIBE `from` sent `to`
+/// for `stream`.
+fn last_subscribe(r: &Room, from: usize, to: usize, stream: StreamId) -> Option<(u8, [u8; 3])> {
+    r.frames(from, to)
+        .into_iter()
+        .filter_map(|(_, f)| match f {
+            CallFrameOwned::Subscribe(s) if s.stream == stream => {
+                Some((s.flags, [s.max_spatial, s.max_temporal, s.max_quality]))
+            }
+            _ => None,
+        })
+        .last()
+}
+
+/// **A listener that takes the sound alone is sent no picture, through a
+/// relay too.** A person's sound and camera are one stream, so a listener
+/// cannot leave the stream to be rid of the picture. L says "no picture" to
+/// R; R, whose viewer shows nothing of P, asks P for no picture; P sends R the
+/// sound, R sends it on, and not one chunk of the picture crosses either link,
+/// the base layer neither. When L shows P small, the ask climbs to the base
+/// layer; when it takes the sound alone again, it falls back.
+///
+/// Would catch: the least a listener can ask for being the base layer, which is
+/// the whole picture of an app that sends one size (three students asked for
+/// the sound of the others and were sent every picture); the sound held back
+/// with the picture; a relay that asks its parent for more than the listener
+/// behind it takes.
+#[test]
+fn a_listener_that_takes_the_sound_alone_is_sent_no_picture() {
+    let (mut r, sp) = layered_chain(&[(0, 1), (1, 0), (1, 2), (2, 1)]);
+    let none = Some(LayerPolicy::SOUND_ONLY);
+    let dot = Some(LayerPolicy::BLINKING_DOT);
+    let pictures = |r: &Room| {
+        [
+            r.got_at(1, sp, Layer::BASE),
+            r.got_at(1, sp, UPPER),
+            r.got_at(2, sp, Layer::BASE),
+            r.got_at(2, sp, UPPER),
+        ]
+    };
+    let sound = |r: &Room| {
+        [
+            r.got_opaque.get(&(1, sp)).copied().unwrap_or(0),
+            r.got_opaque.get(&(2, sp)).copied().unwrap_or(0),
+        ]
+    };
+    // R's viewer shows nothing of P; L takes the sound alone.
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: none,
+        },
+    );
+    run_sound(&mut r, 1_000, sp);
+    let (p, s) = (pictures(&r), sound(&r));
+    let n = run_sound(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp).0, none, "R asks P for no picture");
+    assert_eq!(pictures(&r), p, "no chunk of the picture crosses a link");
+    assert_eq!(sound(&r), [s[0] + n, s[1] + n], "the sound is whole");
+
+    // L shows P small: the base layer comes, and nothing above it.
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: dot,
+        },
+    );
+    let p = pictures(&r);
+    let n = run_sound(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp).0, dot);
+    assert_eq!(pictures(&r), [p[0] + n, p[1], p[2] + n, p[3]]);
+
+    // And the sound alone again.
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: none,
+        },
+    );
+    run_sound(&mut r, 1_000, sp);
+    let (p, s) = (pictures(&r), sound(&r));
+    let n = run_sound(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp).0, none);
+    assert_eq!(pictures(&r), p);
+    assert_eq!(sound(&r), [s[0] + n, s[1] + n]);
+}
+
+/// **A parent of an older build is not told "no picture".** The word is a flag
+/// of the SUBSCRIBE, and a node up to 47.11.2 refuses a SUBSCRIBE with a flag
+/// it does not know. P never said that its asks are whole. R, which needs the
+/// sound alone, asks P for the base layer, the least such a node knows, and
+/// goes on taking the stream from it.
+///
+/// Would catch: a listener that loses a stream of an older publisher the
+/// moment its app says "sound only".
+#[test]
+fn a_parent_of_an_older_build_is_asked_for_the_base_layer_not_for_no_picture() {
+    let (mut r, sp) = layered_chain(&[(1, 2), (2, 1)]);
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: Some(LayerPolicy::SOUND_ONLY),
+        },
+    );
+    run_sound(&mut r, 1_000, sp);
+    let before = r.got_opaque.get(&(2, sp)).copied().unwrap_or(0);
+    let pictures = [r.got_at(1, sp, Layer::BASE), r.got_at(2, sp, Layer::BASE)];
+    let n = run_sound(&mut r, 5_000, sp);
+    assert_eq!(
+        last_subscribe(&r, 1, 0, sp),
+        Some((super::msg::SUBSCRIBE_FORWARD_CAPABLE, [0, 0, 0])),
+        "to P: the base layer, and no flag P does not know"
+    );
+    let (flags, _) = last_subscribe(&r, 2, 1, sp).expect("L asked R");
+    assert_ne!(
+        flags & super::msg::SUBSCRIBE_NO_PICTURE,
+        0,
+        "to R, which knows the word: no picture"
+    );
+    assert_eq!(r.primary(1, sp), Some(0), "R still takes the stream from P");
+    assert_eq!(
+        r.got_opaque.get(&(2, sp)).copied().unwrap_or(0),
+        before + n,
+        "L hears all of it"
+    );
+    assert_eq!(
+        [r.got_at(1, sp, Layer::BASE), r.got_at(2, sp, Layer::BASE)],
+        [pictures[0] + n, pictures[1]],
+        "P sends R its pictures as before; R sends L none"
+    );
 }
 
 /// **Only a whole ask is obeyed, and only a whole ask is passed up.** A node up
