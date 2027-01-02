@@ -1343,8 +1343,9 @@ impl<P: PeerRef> Admission<P> {
     }
 
     /// Subscribers displaced by forwarder preemption, or by a primary a
-    /// publisher without one let in ([`Self::standbys_give_way`]), since the
-    /// last call; the caller sends each a [`super::ShedReason::Preempted`].
+    /// publisher without one let in (row S3, under a ceiling the line
+    /// taught), since the last call; the caller sends each a
+    /// [`super::ShedReason::Preempted`].
     pub fn take_preempted(&mut self) -> Vec<P> {
         std::mem::take(&mut self.preempted)
     }
