@@ -42,6 +42,30 @@ fn cut_call(n: usize, relay: &[bool]) -> Net {
     net
 }
 
+/// How many members each member of a call of `n` has a link to.
+fn links_in(n: usize) -> Vec<usize> {
+    let peers: Vec<PeerRef> = (0..n).map(|i| PeerRef::new(&name_of(i))).collect();
+    Plan::of(&peers).links.iter().map(BTreeSet::len).collect()
+}
+
+/// The control messages `node` sent, by kind, and their bytes.
+fn said(n: &Net, node: usize) -> String {
+    let kinds: Vec<String> = n
+        .controls_kind
+        .iter()
+        .filter(|((from, _), _)| *from == node)
+        .map(|((_, kind), c)| format!("{kind:#04x}: {c}"))
+        .collect();
+    format!(
+        "{} messages, {} bytes, by kind {kinds:?}",
+        n.controls_of.get(&node).copied().unwrap_or(0),
+        n.controls_bytes.get(&node).copied().unwrap_or(0),
+    )
+}
+
+/// The kind of an OFFER among the control messages.
+const OFFER: u8 = 0x07;
+
 /// A picture of two layers: a small one of `small` bytes and the rest of it.
 fn layered(n: &mut Net, node: usize, stream: StreamId, i: u32, small: u32, rest: u32) {
     picture(n, node, stream, Layer::BASE, i, small);
@@ -220,26 +244,40 @@ fn a_class_of_fifty_the_teacher_shows_every_student() {
         .map(|node| passed(&n, node, streams[TEACHER]))
         .max()
         .unwrap_or(0);
-    let (busy, controls) = n
-        .controls_of
-        .iter()
-        .max_by_key(|(_, c)| **c)
-        .map_or((0, 0), |(node, c)| (*node, *c));
-    let kinds: Vec<String> = n
-        .controls_kind
-        .iter()
-        .filter(|((node, _), _)| *node == busy)
-        .map(|((_, kind), c)| format!("{kind:#04x}: {c}"))
-        .collect();
+    // No student carries more than a quarter of what the teacher takes in.
+    assert!(
+        for_teacher * 4 <= into_teacher,
+        "one student passes on {for_teacher} of the {into_teacher} bytes the teacher took in"
+    );
+    // Nobody offers every stream it carries to every link every second: its
+    // own, a few in turn, and those a member takes from it or asked it for.
+    let links = links_in(N);
+    let whole_secs = (n.now - T0).div_ceil(1_000);
+    for node in 0..N {
+        let offers = n.controls_kind.get(&(node, OFFER)).copied().unwrap_or(0);
+        let most = 6 * links[node] as u64 * whole_secs;
+        assert!(
+            offers <= most,
+            "node {node} with {} links sent {offers} offers in {whole_secs} s: {}",
+            links[node],
+            said(&n, node)
+        );
+    }
+    let busy = (0..N)
+        .max_by_key(|node| n.controls_bytes.get(node).copied().unwrap_or(0))
+        .unwrap_or(0);
     let kbit = |bytes: u64| bytes as f64 * 8.0 / secs / 1_000.0;
     println!(
         "class of {N}: the teacher takes in {:.0} kbit/s; the busiest student passes on {:.0} kbit/s of \
-         students' pictures and {:.0} kbit/s of the teacher's; the most control messages one member \
-         sent: {:.0} a second (node {busy}, by kind {kinds:?})",
+         students' pictures and {:.0} kbit/s of the teacher's; the teacher (node {TEACHER}, {} links) said {}; \
+         the member that said the most (node {busy}, {} links) said {}; all of that in {whole_secs} s",
         kbit(into_teacher),
         kbit(for_teacher),
         kbit(of_teacher),
-        controls as f64 / ((n.now - T0) as f64 / 1_000.0),
+        links[TEACHER],
+        said(&n, TEACHER),
+        links[busy],
+        said(&n, busy),
     );
 }
 
@@ -309,10 +347,14 @@ fn one_phones_stream_reaches_a_hundred_viewers_over_one_copy() {
         })
         .max()
         .unwrap_or(0);
+    let whole_secs = (n.now - T0).div_ceil(1_000);
     println!(
-        "stream to {} viewers: the deepest is {deepest} deep; the last viewer's first picture was sent {} ms after the start",
+        "stream to {} viewers: the deepest is {deepest} deep; the last viewer's first picture was sent {} ms after the start; \
+         the phone ({} links) said {} in {whole_secs} s",
         N - 1,
         first.saturating_sub(began),
+        links_in(N)[PHONE],
+        said(&n, PHONE),
     );
     assert!(deepest <= 5, "a viewer is {deepest} deep");
 }

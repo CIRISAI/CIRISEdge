@@ -1833,3 +1833,76 @@ fn a_viewer_spreads_its_asks_over_the_members_next_to_it() {
     assert_eq!(first_asks(true), vec![2, 2, 2]);
     assert_eq!(first_asks(false), vec![6, 0, 0], "the premise");
 }
+
+/// **In a call larger than one cell a member offers a neighbour a few of the
+/// streams it shows each second, in turn.** V shows twelve streams and passes
+/// them on. N has a link to V and takes none of them. In a call of 20, V
+/// offers N four of them in each offer period and each of the twelve within
+/// three periods. In a call of 16 it offers all twelve every period, as it
+/// always did.
+///
+/// Would catch: a teacher that shows 49 pictures and offers each of them to
+/// each of its links every second (the class of fifty: 725 offers a second
+/// from the teacher, before this rule).
+#[test]
+fn a_member_that_shows_many_streams_offers_a_few_at_a_time() {
+    use super::room::UNASKED_OFFERS;
+    // 0 = V; 1 = N; 2 to 13 publish.
+    let periods = |members: usize| {
+        let mut r = Room::unlinked(members, &[0]);
+        for n in 1..14 {
+            r.link(0, n);
+            r.event(0, TreeIn::AsksWhole(ix(n)));
+            r.event(n, TreeIn::AsksWhole(ix(0)));
+        }
+        let pubs: Vec<(usize, StreamId)> = (2..14).map(|p| (p, r.publish(p))).collect();
+        for (_, s) in &pubs {
+            r.event(
+                1,
+                TreeIn::Shown {
+                    stream: *s,
+                    on: false,
+                },
+            );
+        }
+        r.run(3_000, &pubs);
+        for (_, s) in &pubs {
+            assert!(r.primary(0, *s).is_some(), "V takes every stream");
+            assert_eq!(r.primary(1, *s), None, "N takes none");
+        }
+        let from = r.now;
+        r.run(4_000, &pubs);
+        let mut by_period: BTreeMap<u64, BTreeSet<StreamId>> = BTreeMap::new();
+        for (at, f) in r.frames(0, 1) {
+            if at <= from || !matches!(f, CallFrameOwned::Offer(_)) {
+                continue;
+            }
+            if let Some(s) = frame_stream(f) {
+                by_period.entry(at).or_default().insert(s);
+            }
+        }
+        by_period.into_values().collect::<Vec<_>>()
+    };
+    let large = periods(20);
+    assert!(large.len() >= 3, "{} offer periods", large.len());
+    for p in &large {
+        assert_eq!(p.len(), UNASKED_OFFERS, "offered in one period: {p:?}");
+    }
+    for three in large.windows(3) {
+        let all: BTreeSet<StreamId> = three.iter().flatten().copied().collect();
+        assert_eq!(
+            all.len(),
+            12,
+            "every stream is offered within three periods"
+        );
+    }
+    let small = periods(16);
+    assert!(small.len() >= 3);
+    for p in &small {
+        assert_eq!(
+            p.len(),
+            12,
+            "a call of one cell offers every stream every period"
+        );
+    }
+}

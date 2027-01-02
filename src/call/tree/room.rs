@@ -147,6 +147,13 @@ pub(super) const WANT_EVERY_MS: u64 = 1_000;
 pub(super) const WANT_HOLDS_MS: u64 = 3 * WANT_EVERY_MS + 500;
 /// Members remembered as having sent a stream's binding.
 const VIA_MAX: usize = 8;
+/// In a call larger than one cell: the streams this node passes on that it
+/// offers, in one offer period, to a member that neither takes them here nor
+/// asked for them. They go in turn, so a member hears of every stream its
+/// neighbour carries, a few a second; one it needs now it asks for. Without
+/// the limit a member that shows 49 streams offered each of them to each of
+/// its twenty links every second.
+pub(super) const UNASKED_OFFERS: usize = 4;
 /// How long after a link came up its end counts as one that says nothing of its
 /// asks. What an end carries and asks is its first word on a link; until it is
 /// here, the end is of no build yet.
@@ -3399,17 +3406,19 @@ impl AlmState {
                     }
                 }
                 self.offered_at.insert(*peer, now.max(1));
+                let open: Vec<StreamId> = relay_offers
+                    .iter()
+                    .filter(|(_, skip, _)| !skip.contains(peer))
+                    .map(|(s, _, _)| *s)
+                    .collect();
+                let offered = self.offered_now(peer, &open);
                 let mut frames: Vec<&CallFrameOwned> = own_frame
                     .iter()
                     .chain(share_frames.iter())
                     .chain(
                         relay_offers
                             .iter()
-                            .filter(|(s, skip, f)| {
-                                !skip.contains(peer)
-                                    && self.reads_offer(peer, f)
-                                    && self.offers_to(*s, peer)
-                            })
+                            .filter(|(s, _, f)| offered.contains(s) && self.reads_offer(peer, f))
                             .map(|(_, _, f)| f),
                     )
                     .collect();
@@ -3426,10 +3435,7 @@ impl AlmState {
                 // R29 — the publisher's signed backlog word goes with the
                 // offers: its own while backlogged; a relay's, byte for
                 // byte, the latest it verified of each stream it offers.
-                for (s, skip, _) in &relay_offers {
-                    if skip.contains(peer) || !self.offers_to(*s, peer) {
-                        continue;
-                    }
+                for s in &offered {
                     if let Some(f) = self.relayed_stamp_to_forward(*s, now) {
                         out.push(Outgoing {
                             to: *peer,
@@ -3534,18 +3540,11 @@ impl AlmState {
         queued.max(self.uplink_backlog_ms().unwrap_or(0))
     }
 
-    /// `o` as the OFFER frame of `stream`: the policy bit (this node offers
-    /// to relay) and the age of the uplink estimate its headroom came from.
-    /// Whether the stream `s`, which this node passes on, is offered to `peer`.
-    /// A stream this node's own viewer shows is offered to every member it has
-    /// a link to. One that it takes only for others is offered to those who
-    /// take it from here and to those who asked for it, and to an end of a
-    /// build that cannot ask; anybody else who needs it asks. A member that
-    /// passes on forty streams for one viewer would otherwise offer each of
-    /// them to each of its twenty links every second.
-    fn offers_to(&self, s: StreamId, peer: &MemberIx) -> bool {
-        !self.declined.contains(&s)
-            || !self.asks_whole.contains(peer)
+    /// Whether `peer` is owed the offer of the stream `s` every offer period:
+    /// it takes the stream here, it asked for it, or it is an end of a build
+    /// that cannot ask.
+    fn owes_offer(&self, s: StreamId, peer: &MemberIx) -> bool {
+        !self.asks_whole.contains(peer)
             || self
                 .relays
                 .get(&s)
@@ -3554,6 +3553,33 @@ impl AlmState {
                 .wanted_by
                 .get(&s)
                 .is_some_and(|w| w.get(peer).is_some_and(|x| x.until > self.now))
+    }
+
+    /// Which of `streams`, which this node passes on, are offered to `peer` in
+    /// this offer period. Every one it is owed. Of the others, those this
+    /// node's own viewer shows: all of them in a call of one cell, and
+    /// [`UNASKED_OFFERS`] in turn in a larger one. A stream this node takes
+    /// only for others is offered to nobody unasked: whoever needs it asks. A
+    /// member that passes on forty streams for one viewer would otherwise offer
+    /// each of them to each of its twenty links every second.
+    fn offered_now(&self, peer: &MemberIx, streams: &[StreamId]) -> BTreeSet<StreamId> {
+        let mut now: BTreeSet<StreamId> = BTreeSet::new();
+        let mut unasked: Vec<StreamId> = Vec::new();
+        for s in streams {
+            if self.owes_offer(*s, peer) {
+                now.insert(*s);
+            } else if !self.declined.contains(s) {
+                unasked.push(*s);
+            }
+        }
+        if many_cells(self.members.len()) && unasked.len() > UNASKED_OFFERS {
+            let round = usize::try_from(self.offer_round).unwrap_or(0);
+            let from = round.wrapping_mul(UNASKED_OFFERS) % unasked.len();
+            unasked.rotate_left(from);
+            unasked.truncate(UNASKED_OFFERS);
+        }
+        now.extend(unasked);
+        now
     }
 
     /// Whether `peer` reads the OFFER `f`. An end that did not say its asks are
@@ -3568,6 +3594,8 @@ impl AlmState {
         }
     }
 
+    /// `o` as the OFFER frame of `stream`: the policy bit (this node offers
+    /// to relay) and the age of the uplink estimate its headroom came from.
     fn offer_frame(&self, stream: StreamId, o: super::Offer<MemberIx>) -> CallFrameOwned {
         let mut f = frame(&self.hashes, stream, &ControlMsg::Offer(o));
         if let CallFrameOwned::Offer(w) = &mut f {
