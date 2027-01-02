@@ -451,6 +451,7 @@ impl Call {
             out_links: HashMap::new(),
             picture_links: HashMap::new(),
             held: HashMap::new(),
+            silent: HashSet::new(),
             signs: Signs::default(),
             left: VecDeque::new(),
             between: VecDeque::new(),
@@ -899,6 +900,8 @@ pub struct CallDriver {
     picture_links: HashMap<LinkId, SharedPictureOut>,
     /// Pieces of pictures that wait for room on their link.
     held: HashMap<LinkId, Held>,
+    /// The links whose far end was told to the core as silent, while that lasts.
+    silent: HashSet<LinkId>,
     /// Signs of life of the voices sent in reserve.
     signs: Signs,
     /// Links that are gone, and whose they were: units still come for them.
@@ -1158,6 +1161,9 @@ impl CallDriver {
                 self.core.on_line(now, line.as_ref());
                 self.shared
                     .set_line(line.map(|l| LineReading { limited, ..l }));
+                for link in self.newly_silent(now) {
+                    self.step(CoreIn::LegSilent { link });
+                }
             }
             self.let_go(now);
             let sealing = self.core.is_sealing();
@@ -1550,6 +1556,28 @@ impl CallDriver {
             }
         }
         self.hand_over(now, &unit);
+    }
+
+    /// The links that pieces go out on and whose far end has begun to say nothing for
+    /// [`CallCore::leg_gone_ms`].
+    ///
+    /// Only a far end that did report: a peer from before 47.9.0 reports nothing of its
+    /// line at all, and its silence says nothing of it. A piece goes out at least every
+    /// 200 ms however much is on the way, so the silence is counted for as long as the
+    /// call has something for that member.
+    fn newly_silent(&mut self, now: u64) -> Vec<LinkId> {
+        let gone = self.core.leg_gone_ms();
+        let mut begun = Vec::new();
+        for (link, (hop, _)) in &self.out_links {
+            let line = hop.line(now).filter(|_| hop.heard_ms().is_some());
+            if !line.is_some_and(|l| l.silent && l.queue_ms >= gone) {
+                self.silent.remove(link);
+            } else if self.silent.insert(*link) {
+                begun.push(*link);
+            }
+        }
+        self.silent.retain(|l| self.out_links.contains_key(l));
+        begun
     }
 
     /// Hand over what has waited, as far as there is room, and drop what has grown too

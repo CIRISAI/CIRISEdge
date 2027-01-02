@@ -72,6 +72,9 @@ pub const ALM_RELAY_OFF_SHED: &str = "relay_shed:relay_off";
 
 /// ALM C2 — a subscriber shed by this node.
 pub const ALM_SHED: &str = "alm_shed";
+/// Count: a member this node sent a stream to gave no sign of life and was
+/// given up, its link still up (`TreeIn::Silent`).
+pub const ALM_CHILD_SILENT: &str = "alm_child_silent";
 /// Count: nobody had room for a speaker's picture, and the sound alone was asked for.
 pub const ALM_SOUND_ALONE: &str = "alm_sound_alone";
 

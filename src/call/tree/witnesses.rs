@@ -2548,3 +2548,47 @@ fn a_line_that_stays_short_is_folded_once_a_window() {
     assert_eq!(copies(&r).len(), 1, "the one it has to keep");
     assert_eq!(said(&r), 5, "{}", r.nodes[0].log_tail());
 }
+
+/// **A member that stops is given up, and the stream comes back.** A call of
+/// 20; P's line carries one copy, which goes to one member, and the other
+/// four take the stream from that one. It stops: it receives nothing and
+/// does nothing, and its links stay up. Nobody is handed a chunk. P's node
+/// tells it that the member has fallen silent; P gives it up, lets in the
+/// next that asks, and within ten seconds the four that live are handed the
+/// stream again, all of it.
+///
+/// Would catch: a member that leaves a sender's books only when it
+/// unsubscribes, its link closes or the uplink is short. Without the word of
+/// the silence nobody was handed a chunk for the 60 seconds watched.
+#[test]
+fn a_member_that_stops_is_given_up_and_the_stream_comes_back() {
+    let (mut r, sp) = six_around_a_publisher(20);
+    r.line.insert(0, 60_000.0);
+    r.run(40_000, &[(0, sp)]);
+    let kept = copies(&r);
+    assert_eq!(kept.len(), 1);
+    let x = kept[0] as usize;
+    let alive: Vec<usize> = (1..6).filter(|m| *m != x).collect();
+    let got = |r: &Room| -> Vec<u64> { alive.iter().map(|m| got_all(r, *m, sp)).collect() };
+
+    r.dead.insert(x);
+    let before = got(&r);
+    r.run(5_000, &[(0, sp)]);
+    assert_eq!(got(&r), before, "nobody is handed a chunk");
+    assert_eq!(copies(&r), kept, "P still sends to the one that stopped");
+
+    r.event(0, TreeIn::Silent(ix(x)));
+    assert_eq!(counted(&r, 0, super::labels::ALM_CHILD_SILENT), 1);
+    assert!(!copies(&r).contains(&ix(x)), "given up");
+    r.run(10_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 1, "one copy, to one that lives");
+    assert!(!copies(&r).contains(&ix(x)));
+    // 16 chunks a second: all of five seconds.
+    let before = got(&r);
+    r.run(5_000, &[(0, sp)]);
+    let handed: Vec<u64> = got(&r).iter().zip(&before).map(|(a, b)| a - b).collect();
+    assert!(handed.iter().all(|n| *n >= 80), "all four: {handed:?}");
+    // Said again of one that holds nothing here, it counts nothing.
+    r.event(0, TreeIn::Silent(ix(x)));
+    assert_eq!(counted(&r, 0, super::labels::ALM_CHILD_SILENT), 1);
+}

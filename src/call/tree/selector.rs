@@ -285,6 +285,9 @@ pub struct ParentSelector<P: PeerRef> {
     /// last heard on any path, and when last ([`RESAY_FIRST_MS`]).
     resaid: u32,
     resaid_at_ms: u64,
+    /// Row RS — when the primary last answered anything: a primary asked
+    /// again that says nothing is gone ([`REQUEST_TIMEOUT_MS`]).
+    answered_at_ms: u64,
     /// Whether this node takes the stream at all ([`Self::set_wanted`]).
     wanted: bool,
 }
@@ -328,6 +331,7 @@ impl<P: PeerRef> ParentSelector<P> {
             late_moved: false,
             resaid: 0,
             resaid_at_ms: 0,
+            answered_at_ms: 0,
             wanted: true,
         }
     }
@@ -371,6 +375,7 @@ impl<P: PeerRef> ParentSelector<P> {
             late_moved: _,
             resaid: _,
             resaid_at_ms: _,
+            answered_at_ms: _,
             wanted: _,
         } = self;
         if let Some(m) = to(me) {
@@ -893,6 +898,9 @@ impl<P: PeerRef> ParentSelector<P> {
         else {
             return out;
         };
+        if self.primary.as_ref() == Some(from) {
+            self.answered_at_ms = now_ms;
+        }
         // An ADMIT names the role it answers (admission echoes the request's
         // role). One for another role than the request now out answers an
         // older request: the answer to the current one is still to come (or
@@ -1870,6 +1878,31 @@ impl<P: PeerRef> ParentSelector<P> {
             } else if dead || now_ms.saturating_sub(since_ms) > 4 * REQUEST_TIMEOUT_MS {
                 // The new parent never confirmed: back to standby.
                 out.push(self.request(now_ms, &newp, Role::Standby, "promote failed", log));
+            }
+        }
+
+        // Row RS, the other end of it — the primary was asked again and says
+        // nothing. One that lives answers: a child it holds with the same
+        // ADMIT, one it lost with a no. So one that stays silent for as long
+        // as an unanswered subscribe waits is gone, its link up or not. The
+        // idle rule above cannot tell: where every path to the stream runs
+        // through the one member that stopped, nothing arrives on any path,
+        // and the stream read as idle until that member's link closed
+        // (CIRISEdge#1332).
+        if let Some(p) = self.primary.clone() {
+            let waited = now_ms.saturating_sub(self.resaid_at_ms) >= REQUEST_TIMEOUT_MS;
+            if self.resaid > 0 && waited && self.answered_at_ms < self.resaid_at_ms {
+                let c = self.cands.get_mut(&p).expect("present");
+                if c.link == Link::Primary && c.health.mark_down(now_ms).is_some() {
+                    log.record(
+                        now_ms,
+                        &me,
+                        DecisionKind::PeerState,
+                        Some(&p),
+                        PeerState::Down as i64,
+                        "asked again: no answer",
+                    );
+                }
             }
         }
 

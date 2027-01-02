@@ -848,6 +848,49 @@ fn the_largest_picture_follows_who_is_in_the_call() {
     }
 }
 
+/// The call tells its tree when the far end of a leg it sends on has fallen
+/// silent, and the tree gives that member up. Alice speaks, bob hears her.
+/// Told of a link nobody has, nothing happens. Told of the link to bob, the
+/// tree counts it once and alice sends bob nothing more. Bob lives after all:
+/// he asks again and hears her again.
+///
+/// Would catch: a core that does not hand the silence on, and a member given
+/// up that is never taken back.
+#[test]
+fn a_silent_leg_is_told_to_the_tree() {
+    let gave_up = |n: &Net| {
+        let counts = &n.nodes[0].counts;
+        counts.get("alm_child_silent").copied().unwrap_or(0)
+    };
+    let sent_to = |n: &Net| n.nodes[0].core.tree.own_children().len();
+    let mut n = full_mesh(&[("alice", 1), ("bob", 2)]);
+    let sa = n.publish_audio(0);
+    n.run(200);
+    let speak = |n: &mut Net, words: usize| {
+        for _ in 0..words {
+            n.say(0, sa, "a");
+            n.run(40);
+        }
+    };
+    speak(&mut n, 50);
+    assert_eq!(n.heard(1, "alice").len(), 50);
+    assert_eq!(sent_to(&n), 1);
+
+    n.input(0, CoreIn::LegSilent { link: LinkId(7) });
+    assert_eq!((gave_up(&n), sent_to(&n)), (0, 1), "a link nobody has");
+    n.input(0, CoreIn::LegSilent { link: LinkId(1) });
+    assert_eq!((gave_up(&n), sent_to(&n)), (1, 0));
+    speak(&mut n, 25);
+    assert_eq!(n.heard(1, "alice").len(), 50, "nothing more");
+
+    speak(&mut n, 250);
+    assert_eq!(sent_to(&n), 1, "he asked again");
+    let before = n.heard(1, "alice").len();
+    speak(&mut n, 50);
+    assert_eq!(n.heard(1, "alice").len(), before + 50);
+    assert_eq!(gave_up(&n), 1);
+}
+
 /// Two members hear each other: each publishes, each is heard in order, each
 /// binding was asked about once and answered by the store.
 #[test]

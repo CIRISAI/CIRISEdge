@@ -2160,6 +2160,34 @@ impl AlmState {
         self.ensure_own_primaries();
     }
 
+    /// `peer` is sent a stream here and gives no sign of life: it holds no
+    /// commitment here, as if its link had closed. Nothing else of it is
+    /// forgotten, its link is up, and where it lives after all it asks again
+    /// and is let in like anybody.
+    ///
+    /// A member leaves a sender's books when it unsubscribes, when its link
+    /// closes, or when the uplink is short. None of that happens where a
+    /// device stops and its link has not closed yet, and a publisher whose
+    /// line carries one copy went on sending that copy to it and refused
+    /// everybody else: in a call of 20 nobody was handed a chunk for the 60
+    /// seconds that were watched (CIRISEdge#1332).
+    pub(super) fn on_child_silent(&mut self, peer: MemberIx) {
+        let p = peer;
+        let mut held = self.own.release(&p);
+        for (a, _) in self.shares.values_mut() {
+            held |= a.release(&p);
+        }
+        for a in self.relays.values_mut() {
+            held |= a.release(&p);
+        }
+        if !held {
+            return;
+        }
+        self.label(super::labels::ALM_CHILD_SILENT);
+        self.provisional.retain(|(_, c), _| *c != peer);
+        self.ensure_own_primaries();
+    }
+
     /// An ADMIT this node made for `stream` could not be delivered (the
     /// link refused it for good): the commitment it named is released, so no
     /// slot is held for a child that never heard it was admitted (it asks
@@ -4139,6 +4167,10 @@ pub enum TreeIn<'a> {
     PeerUp(MemberIx),
     /// The links to `m` are gone, both ways.
     PeerDown(MemberIx),
+    /// This node sends `m` media, and for as long as a viewer waits before
+    /// it calls a parent down the far end of that leg has reported nothing.
+    /// Its link is still up. Given once when that begins.
+    Silent(MemberIx),
     /// The link's smoothed RTT to `m` (ms); 20 until read.
     Rtt {
         /// The member.
@@ -4392,6 +4424,12 @@ pub struct RoomTree {
 }
 
 impl RoomTree {
+    /// How long a viewer hears nothing of a parent before it calls it down.
+    #[must_use]
+    pub fn down_silence_ms(&self) -> u64 {
+        self.st.cfg.down_silence_ms
+    }
+
     /// A tree for member `me`, seeded for its jitter.
     #[must_use]
     pub fn new(cfg: TreeConfig, me: MemberIx, seed: u64) -> Self {
@@ -4471,6 +4509,7 @@ impl RoomTree {
                 self.rtt.remove(&m);
                 self.st.on_peer_down(m);
             }
+            TreeIn::Silent(m) => self.st.on_child_silent(m),
             TreeIn::Rtt { m, ms } => {
                 self.rtt.insert(m, ms);
             }
@@ -5220,6 +5259,9 @@ mod tests {
         asked: Vec<u64>,
         /// A answers no SUBSCRIBE with yes from here on.
         full: bool,
+        /// A has stopped: it says nothing and answers nothing, and the link
+        /// between the two is up.
+        stopped: bool,
     }
 
     impl Pair {
@@ -5235,6 +5277,7 @@ mod tests {
                 seq: 0,
                 asked: Vec::new(),
                 full: false,
+                stopped: false,
             }
         }
 
@@ -5249,7 +5292,7 @@ mod tests {
             for _ in 0..ms / 20 {
                 self.a.now += 20;
                 self.b.now += 20;
-                if talks {
+                if talks && !self.stopped {
                     self.seq += 1;
                     self.a.on_own_published(300, true);
                     if self.sent_to_b() {
@@ -5259,7 +5302,10 @@ mod tests {
                     }
                 }
                 if self.a.now.is_multiple_of(TICK_MS) {
-                    let from_a = self.a.tick(&[B]);
+                    let mut from_a = self.a.tick(&[B]);
+                    if self.stopped {
+                        from_a.clear();
+                    }
                     let mut to_a = deliver(&mut self.b, A, &from_a);
                     to_a.extend(self.b.tick(&[A]));
                     for f in to_a {
@@ -5270,7 +5316,9 @@ mod tests {
                         if asks {
                             self.asked.push(self.b.now);
                         }
-                        let answers = if asks && self.full {
+                        let answers = if self.stopped {
+                            Vec::new()
+                        } else if asks && self.full {
                             vec![Outgoing {
                                 to: B,
                                 frame: encode(
@@ -5321,6 +5369,35 @@ mod tests {
         assert_eq!(p.run(3_600_000, false), 0);
         assert!(p.asked.len() <= 6 + 120, "{}", p.asked.len());
         assert_eq!(p.run(1_000, true), 50, "its first word is heard");
+    }
+
+    /// A source that stopped, its link up, is left within seconds. Nothing
+    /// arrives on any path, so it is asked again, two seconds on; it says
+    /// nothing; and when an unanswered subscribe would have counted as
+    /// refused, it is down. When it lives again it is taken back.
+    ///
+    /// Would catch a listener that reads a source that stopped as one with
+    /// nothing to say until its link closes: where every path to a stream ran
+    /// through the one member that stopped, nobody looked for another way
+    /// (CIRISEdge#1332). The other side of it is the test above: a member
+    /// with nothing to say answers, and is kept and asked less and less.
+    #[test]
+    fn a_source_that_stopped_and_answers_nothing_is_left_in_seconds() {
+        use crate::call::tree::selector::{REQUEST_TIMEOUT_MS, RESAY_FIRST_MS};
+        let mut p = Pair::new();
+        assert!(p.run(5_000, true) > 200);
+        p.stopped = true;
+        p.asked.clear();
+        let waits = RESAY_FIRST_MS + REQUEST_TIMEOUT_MS;
+        p.run(waits - 500, true);
+        assert_eq!(p.b.parents()[0].primary, Some(A), "asked, and waited for");
+        assert_eq!(p.asked.len(), 1, "{:?}", p.asked);
+        p.run(1_000, true);
+        assert_eq!(p.b.parents()[0].primary, None, "asked at {:?}", p.asked);
+        p.stopped = false;
+        p.run(30_000, true);
+        assert_eq!(p.b.parents()[0].primary, Some(A), "asked at {:?}", p.asked);
+        assert_eq!(p.run(5_000, true), 250);
     }
 
     /// Would catch a listener that takes no for an answer to an ask of its own

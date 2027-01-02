@@ -969,6 +969,13 @@ pub enum CoreIn<'a> {
         /// A message is outstanding.
         busy: bool,
     },
+    /// Pieces go out on `link`, and its far end, which did report, has
+    /// reported nothing for [`CallCore::leg_gone_ms`]. Given once when that
+    /// begins.
+    LegSilent {
+        /// The link.
+        link: LinkId,
+    },
     /// `bytes` of media went out on the leg to `to`.
     EgressSent {
         /// The member.
@@ -2379,6 +2386,14 @@ impl CallCore {
                     leg.queue_ms = Some(queue_ms);
                 }
                 self.feed_tree(now_ms, TreeIn::Leg { m, queue_ms, busy }, out);
+            }
+            CoreIn::LegSilent { link } => {
+                // The link in use says it of its member; one that was replaced
+                // says nothing of anybody.
+                let m = self.link_member.get(&link).copied();
+                if let Some(m) = m.filter(|m| self.links.get(m) == Some(&link)) {
+                    self.feed_tree(now_ms, TreeIn::Silent(m), out);
+                }
             }
             CoreIn::EgressSent { to, bytes, plain } => {
                 let around = (CHUNK_OVERHEAD - TAG_LEN) as u64;
@@ -3904,6 +3919,14 @@ impl CallCore {
             self.sender.note_keyframe(stream);
             out.push(CoreOut::Event(CallEvent::KeyframeWanted { stream }));
         }
+    }
+
+    /// How long the far end of a leg that pieces go out on says nothing
+    /// before it is told as silent ([`CoreIn::LegSilent`]): as long as a
+    /// viewer waits before it calls a parent down.
+    #[must_use]
+    pub fn leg_gone_ms(&self) -> u64 {
+        self.tree.down_silence_ms()
     }
 
     /// What the far ends say of the own line; `None`: nothing.
