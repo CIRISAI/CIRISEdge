@@ -54,11 +54,12 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
     nothing while the far ends say a queue is on the line. A call of 16 or fewer is as it was.
 
     What it does not do. The line is known once the budget is in force, some two seconds into a call, and until then
-    a publisher sends to two. A second copy is tried about once a minute. A standby is sent a picture of one layer
-    whole, and it is let in on room that nothing has measured: where two copies of a smaller picture fit the line,
-    the phone was at four for most of a second (the same run with `PICTURE=700`). And on a line of 220 kbit/s the
-    call tells the host after 12 s to send voice alone, as 47 does where less than 100 kbit/s is left for sound and
-    picture; that rule is unchanged.
+    a publisher sends to two; a host that knows what its carrier claims could say so (CIRISEdge#1331). A second copy
+    is tried about once a minute. A standby is sent a picture of one layer whole, and it is let in on room that
+    nothing has measured: where two copies of a smaller picture fit the line, the phone was at four for most of a
+    second (the same run with `PICTURE=700`; CIRISEdge#1329). What the pacer throws away is still not told to the
+    call (CIRISEdge#1330). And on a line of 220 kbit/s the call tells the host after 12 s to send voice alone, as 47
+    does where less than 100 kbit/s is left for sound and picture; that rule is unchanged.
   - **Neither has run over the mesh or between devices**, and the two boxes below stay open until they have.
 
   A call of 16 or fewer is on the wire as it was. What stopped the two calls, each by its place in the code, what the

@@ -287,18 +287,20 @@ What that does not do:
 
 - The line is known once the budget is in force, and that takes the far ends' reports: some two
   seconds. Until then a publisher sends to two, as its start has it. A host that knows what its
-  carrier claims could say so and the bound would hold from the start; no host does yet.
+  carrier claims could say so and the bound would hold from the start; no host does yet
+  (CIRISEdge#1331).
 - A second copy is tried about once a minute, when what the line taught is stale.
 - A standby is sent the base layer, and of a picture of one layer that is all of it. It is also let
   in on room that nothing has measured. With a camera that makes 78 kbit/s where the call names 100,
   two copies fit the phone's line: it sent to two, let two more in as standbys after two clean
   seconds, the line filled, and it gave three up within the second (the same run with
-  `PICTURE=700`). Every viewer was handed a picture in every second of that run too.
+  `PICTURE=700`; CIRISEdge#1329). Every viewer was handed a picture in every second of that run
+  too.
 - On a line of 220 kbit/s the call tells the host after 12 s to send voice alone, as 47 does where
   less than 100 kbit/s is left for sound and picture. Of what such a line carries, each datagram's
   framing, seals, signatures and chunk headers leave the picture less than half. That rule is
   unchanged.
-- What the pacer throws away is still not told to the call.
+- What the pacer throws away is still not told to the call (CIRISEdge#1330).
 
 What is left for the two calls: both over the mesh and between devices (being let in takes a real
 group, 8.5); and a standby parent, which sends a viewer of the small picture a second copy of all
