@@ -97,18 +97,20 @@ pub const MAX_TOKEN_LEN: usize = 32;
 pub const MAX_STREAMS_PER_PUBLISHER: usize = 4;
 /// Bound streams held in all: the attendees of a call times the streams each may
 /// publish.
-pub const MAX_STREAMS: usize = 16 * MAX_STREAMS_PER_PUBLISHER;
+pub const MAX_STREAMS: usize = super::core::MAX_ATTENDEES * MAX_STREAMS_PER_PUBLISHER;
 /// Epochs held per stream.
 pub const EPOCHS_PER_STREAM: usize = 2;
 /// Ended streams remembered, since their signed end is final.
 pub const ENDED_REMEMBERED: usize = 256;
 /// Binding ids remembered as verified, so a re-sent binding costs a hash and
-/// not a signature check.
-pub const SEEN_IDS: usize = 128;
-/// Bindings waiting for the store's answer, per link.
-pub const BINDINGS_PENDING_PER_LINK: usize = 4;
-/// Bindings waiting for the store's answer, per call.
-pub const BINDINGS_PENDING_PER_CALL: usize = 16;
+/// not a signature check: every epoch held of every stream.
+pub const SEEN_IDS: usize = MAX_STREAMS * EPOCHS_PER_STREAM;
+/// Bindings waiting for the store's answer, per link: a quarter of the call's,
+/// so one link does not fill the table. A link that comes up is sent the
+/// bindings its far end holds at once, before the store has answered for any.
+pub const BINDINGS_PENDING_PER_LINK: usize = BINDINGS_PENDING_PER_CALL / 4;
+/// Bindings waiting for the store's answer, per call: one for each stream.
+pub const BINDINGS_PENDING_PER_CALL: usize = MAX_STREAMS;
 /// Roster answers cached per call: the room's most members.
 pub const MAX_ROSTER_CACHE: usize = 256;
 /// How long a binding waits for the store, in milliseconds. A publisher
@@ -1116,6 +1118,9 @@ pub struct Bindings {
     retired: HashSet<StreamId>,
     highest: HashMap<(StreamId, u64), u64>,
     pending: VecDeque<Pending>,
+    /// What the last answer about a publisher installed, and the link each
+    /// had come on. No more than were pending.
+    finished_from: Vec<(StreamId, u64)>,
     members: HashMap<PeerRef, (MemberIx, CompositePublicKey)>,
     counts: AuthCounts,
 }
@@ -1135,6 +1140,7 @@ impl Bindings {
             retired: HashSet::new(),
             highest: HashMap::new(),
             pending: VecDeque::new(),
+            finished_from: Vec::new(),
             members: HashMap::new(),
             counts: AuthCounts::default(),
         }
@@ -1204,6 +1210,7 @@ impl Bindings {
         answer: &MemberAnswer,
     ) -> Vec<Result<Bound, AuthError>> {
         let mut out = Vec::new();
+        self.finished_from.clear();
         let waiting: Vec<Pending> = {
             let (mine, rest): (VecDeque<Pending>, VecDeque<Pending>) =
                 std::mem::take(&mut self.pending)
@@ -1237,13 +1244,22 @@ impl Bindings {
                         }
                     };
                     match self.finish(&parsed, &p.wire, *ix, key) {
-                        Ok(bound) => out.push(Ok(bound)),
+                        Ok(bound) => {
+                            self.finished_from.push((bound.stream, p.link));
+                            out.push(Ok(bound));
+                        }
                         Err(e) => out.push(Err(self.refused(e))),
                     }
                 }
             }
         }
         out
+    }
+
+    /// The bindings the last [`Self::on_member`] installed, each with the
+    /// link it had come on (what [`Self::accept`] was given).
+    pub fn take_finished_from(&mut self) -> Vec<(StreamId, u64)> {
+        std::mem::take(&mut self.finished_from)
     }
 
     /// Who may publish may have changed: no answer held is used again, and

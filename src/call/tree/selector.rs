@@ -501,6 +501,13 @@ impl<P: PeerRef> ParentSelector<P> {
         self.members = members.into_iter().collect();
     }
 
+    /// How deep this subscriber may sit from now on: the call grew past one
+    /// cell, or is one cell again. A parent that is too deep now fails over
+    /// like one whose offer came to say so.
+    pub fn set_max_depth(&mut self, depth: u8) {
+        self.cfg.max_depth = depth;
+    }
+
     /// The trust gate's verdict for `p`. Health never changes this.
     pub fn set_eligible(&mut self, p: &P, eligible: bool) {
         if let Some(c) = self.cands.get_mut(p) {

@@ -300,6 +300,12 @@ impl<P: PeerRef> Admission<P> {
         self.members = members.into_iter().collect();
     }
 
+    /// How deep a subscriber may sit from now on: the call grew past one cell,
+    /// or is one cell again. Children already here stay.
+    pub fn set_max_depth(&mut self, depth: u8) {
+        self.cfg.max_depth = depth;
+    }
+
     /// Every member's name changed: each entry follows its member (`to`), and
     /// one whose member has no new name goes with it. Nothing else moves: the
     /// children stay this forwarder's children.

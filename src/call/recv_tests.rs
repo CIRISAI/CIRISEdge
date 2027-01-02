@@ -759,10 +759,10 @@ fn the_tables_are_bounded_and_refuse_by_returning_false() {
         st.add_link(LinkId(0), Path::rx(1, ALICE)),
         "replacing is not growing"
     );
-    for i in 0..MAX_ROUTES as u8 {
-        assert!(st.set_route(StreamId([i; 32]), Route::default()));
+    for i in 0..MAX_ROUTES {
+        assert!(st.set_route(sid_n(i), Route::default()));
     }
-    assert!(!st.set_route(StreamId([200; 32]), Route::default()));
+    assert!(!st.set_route(sid_n(MAX_ROUTES), Route::default()));
     let kids: Vec<Child> = (0..=MAX_CHILDREN as u64)
         .map(|i| Child {
             link: LinkId(i),
@@ -770,7 +770,7 @@ fn the_tables_are_bounded_and_refuse_by_returning_false() {
         })
         .collect();
     assert!(!st.set_route(
-        StreamId([0; 32]),
+        sid_n(0),
         Route {
             children: kids,
             ..Route::default()
@@ -782,6 +782,13 @@ fn the_tables_are_bounded_and_refuse_by_returning_false() {
     assert!(!st.set_peer(9999, PeerRef::new("p")));
     st.remove_link(LinkId(0));
     assert!(st.link(LinkId(0)).is_none());
+}
+
+/// Stream `i` of more streams than one byte tells apart.
+fn sid_n(i: usize) -> StreamId {
+    let mut b = [0u8; 32];
+    b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+    StreamId(b)
 }
 
 fn rf(seq: u64, epoch: u64, stream: u8) -> ReceivedFrame {
@@ -864,18 +871,23 @@ fn the_reorder_window_is_bounded_and_names_its_drops() {
     assert_eq!(dropped, 10);
     // Streams are bounded too.
     let mut w = ReorderWindow::new();
-    for s in 0..MAX_STREAM_WINDOWS as u8 {
+    let of = |i: usize| ReceivedFrame {
+        stream: sid_n(i),
+        ..rf(0, 1, 0)
+    };
+    for s in 0..MAX_STREAM_WINDOWS {
         assert!(w
-            .push(rf(0, 1, s), false, (LinkId(1), Due::Unsaid), 0)
+            .push(of(s), false, (LinkId(1), Due::Unsaid), 0)
             .1
             .is_none());
     }
     assert_eq!(
-        w.push(rf(0, 1, 200), false, (LinkId(1), Due::Unsaid), 0).1,
+        w.push(of(MAX_STREAM_WINDOWS), false, (LinkId(1), Due::Unsaid), 0)
+            .1,
         Some("call_reorder_streams_full")
     );
     assert_eq!(w.streams(), MAX_STREAM_WINDOWS);
-    w.forget(StreamId([0; 32]));
+    w.forget(sid_n(0));
     assert_eq!(w.streams(), MAX_STREAM_WINDOWS - 1);
 }
 

@@ -41,7 +41,8 @@ use std::time::Duration;
 
 use super::msg::{
     self, CallFrame, CallFrameOwned, Offer as WireOffer, Refuse, Shed, StampFields, Subscribe,
-    MAX_ANCESTORS, OFFER_FORWARDING, OFFER_RELAYS, STAMP_LEN, SUBSCRIBE_FORWARD_CAPABLE,
+    MAX_ANCESTORS, MAX_ANCESTORS_47, OFFER_FORWARDING, OFFER_RELAYS, STAMP_LEN,
+    SUBSCRIBE_FORWARD_CAPABLE,
 };
 use super::rxmove::{self, LatencyFloor, Reading};
 use super::selector::OFFER_IS_LIFE_MS;
@@ -134,6 +135,22 @@ pub(super) const SLOW_START_BRIDGE_MS: u64 = 2 * OFFER_EVERY_MS;
 /// stream keeps receiving it (the join gap: join jitter + one offer + one
 /// round trip). Past it, a peer that chose nothing gets nothing.
 pub(super) const PROVISIONAL_MS: u64 = 10_000;
+/// How long a member whose viewer shows a stream waits for somebody to offer
+/// it before it asks a neighbour to take the stream. Where the stream's
+/// publisher is a neighbour, its offer comes within [`OFFER_EVERY_MS`], and the
+/// wait is longer by that. A member that takes the stream for a neighbour and
+/// is not next to its publisher asks on at once.
+pub(super) const WANT_AFTER_MS: u64 = 500;
+/// How often it asks again while nobody offers the stream.
+pub(super) const WANT_EVERY_MS: u64 = 1_000;
+/// How long a neighbour's ask holds here: three of its asks may be lost.
+pub(super) const WANT_HOLDS_MS: u64 = 3 * WANT_EVERY_MS + 500;
+/// Members remembered as having sent a stream's binding.
+const VIA_MAX: usize = 8;
+/// How long after a link came up its end counts as one that says nothing of its
+/// asks. What an end carries and asks is its first word on a link; until it is
+/// here, the end is of no build yet.
+pub(super) const OLDER_AFTER_MS: u64 = 2_000;
 /// The floor a measured stream rate is never priced below (bits/s).
 const MIN_STREAM_BPS: f64 = 16_000.0;
 /// The floor a measured audio rate is never priced below (bits/s).
@@ -174,7 +191,7 @@ impl Hashes {
 
 /// `msg` of `stream` as the frame it travels in. An ancestor with no hash in
 /// the roster (it left) is dropped from the ancestry; an ancestry longer than
-/// [`MAX_ANCESTORS`] is cut (depth is at most 3).
+/// [`MAX_ANCESTORS`] is cut (a member that offers is at most 4 deep).
 fn frame(h: &Hashes, stream: StreamId, msg: &ControlMsg<MemberIx>) -> CallFrameOwned {
     match msg {
         ControlMsg::Subscribe(r) => {
@@ -343,6 +360,46 @@ impl Rate {
     }
 }
 
+/// How deep a stream may be in a call of `members`. A call larger than one cell
+/// links a part of its pairs, and a stream has farther to go.
+fn depth_of(members: usize) -> u8 {
+    if many_cells(members) {
+        super::DEPTH_MANY_CELLS
+    } else {
+        super::DEPTH_ONE_CELL
+    }
+}
+
+/// Whether a call of `members` is larger than one cell
+/// ([`crate::call::cut::CELL`]): its members link to a part of the others.
+fn many_cells(members: usize) -> bool {
+    members > crate::call::cut::CELL
+}
+
+/// A neighbour's ask to take a stream for it.
+#[derive(Debug, Clone, Copy)]
+struct Want {
+    /// It holds until then.
+    until: u64,
+    /// How many members the ask had passed.
+    hops: u8,
+    /// The stream was offered to the asker since.
+    offered: bool,
+}
+
+/// A stream this node needs and has no parent for.
+#[derive(Debug, Clone, Copy)]
+struct Asking {
+    /// Since when.
+    since: u64,
+    /// When a neighbour was last asked to take it; 0: never.
+    last: u64,
+    /// How often one was asked.
+    sent: u32,
+    /// Who was asked last.
+    to: Option<MemberIx>,
+}
+
 /// One stream's parents, as this node chose them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlmParents {
@@ -448,6 +505,21 @@ pub(super) struct AlmState {
     /// with since when: `(own stream, member)`.
     provisional: BTreeMap<(StreamId, MemberIx), u64>,
     told_publisher: BTreeSet<StreamId>,
+    /// Who asked this node to take a stream so that it can be taken from here.
+    wanted_by: BTreeMap<StreamId, BTreeMap<MemberIx, Want>>,
+    /// The members a stream's binding came from, the first one first: the
+    /// way toward its publisher.
+    via: BTreeMap<StreamId, Vec<MemberIx>>,
+    /// The streams this node needs and has no parent for.
+    asking: BTreeMap<StreamId, Asking>,
+    /// Since when the link to each neighbour is up.
+    linked_at: BTreeMap<MemberIx, u64>,
+    /// For a member of the call, the neighbours by the call's cut that lie
+    /// nearer to it than this node, with how many links from it they are
+    /// ([`TreeIn::Toward`]). Empty in a call of one cell.
+    toward: BTreeMap<MemberIx, Vec<(u8, MemberIx)>>,
+    /// Asks to send: `(to, stream, hops)`.
+    wants_out: Vec<(MemberIx, StreamId, u8)>,
     draining_parent: BTreeMap<StreamId, MemberIx>,
     last_primary: BTreeMap<StreamId, Option<MemberIx>>,
     egress: EgressMeter,
@@ -739,6 +811,7 @@ impl AlmState {
         let mut cfg = ControllerConfig::interactive();
         cfg.idle_aware_silence = true;
         cfg.direct_first = true;
+        cfg.max_depth = depth_of(members.len());
         let mut own = Admission::publisher(me, cfg.clone(), None);
         own.set_members(members.iter().copied());
         own.set_slow_start(true);
@@ -768,6 +841,12 @@ impl AlmState {
             asks_whole: BTreeSet::new(),
             provisional: BTreeMap::new(),
             told_publisher: BTreeSet::new(),
+            wanted_by: BTreeMap::new(),
+            via: BTreeMap::new(),
+            asking: BTreeMap::new(),
+            linked_at: BTreeMap::new(),
+            toward: BTreeMap::new(),
+            wants_out: Vec::new(),
             draining_parent: BTreeMap::new(),
             last_primary: BTreeMap::new(),
             leg_queue_ms: BTreeMap::new(),
@@ -1211,15 +1290,183 @@ impl AlmState {
         }
     }
 
-    /// Whether this node takes `stream` at all: its own viewer shows it, or
+    /// Whether this node takes `stream` at all: its own viewer shows it,
     /// somebody takes it from here (a listener, one on standby, or one shed
-    /// whose drain has not ended).
+    /// whose drain has not ended), a neighbour asked for it, or a neighbour
+    /// cannot ask ([`Self::keeps_for_older`]).
     pub(super) fn needed(&self, stream: StreamId) -> bool {
         !self.declined.contains(&stream)
             || self
                 .relays
                 .get(&stream)
                 .is_some_and(|a| !a.forwarding_to().is_empty())
+            || self.asked_for(stream)
+            || self.keeps_for_older(stream)
+    }
+
+    /// Whether this node relays and has a neighbour in the call that did not
+    /// say its asks are whole, and so is of a build that cannot ask for a
+    /// stream ([`crate::call::wire::Wants`]). Such a neighbour finds a stream
+    /// only where it is offered, and a node of its own build offers every
+    /// stream of the call, shown or not. So does this node while it has one:
+    /// it keeps every stream but that neighbour's own. A link that came up
+    /// less than [`OLDER_AFTER_MS`] ago has not had the time to say it.
+    ///
+    /// TODO(#1295): drop this once every platform has a release with the
+    /// refactor out, with the other support for peers of 47.
+    fn keeps_for_older(&self, stream: StreamId) -> bool {
+        let publisher = self.publisher_of.get(&stream);
+        self.relay_capable
+            && self.peers.iter().any(|p| {
+                self.members.contains(p)
+                    && !self.asks_whole.contains(p)
+                    && Some(p) != publisher
+                    && self
+                        .linked_at
+                        .get(p)
+                        .is_some_and(|at| self.now.saturating_sub(*at) >= OLDER_AFTER_MS)
+            })
+    }
+
+    /// Whether a neighbour's ask to take `stream` holds now.
+    fn asked_for(&self, stream: StreamId) -> bool {
+        self.wanted_by
+            .get(&stream)
+            .is_some_and(|w| w.values().any(|x| x.until > self.now))
+    }
+
+    /// `peer` sent the binding of `stream`: it is a way toward the stream's
+    /// publisher, and the first one that did is the nearest.
+    pub(super) fn note_via(&mut self, stream: StreamId, peer: MemberIx) {
+        let v = self.via.entry(stream).or_default();
+        if !v.contains(&peer) && v.len() < VIA_MAX {
+            v.push(peer);
+        }
+    }
+
+    /// `from` asks this node to take `stream`, so that it can take it from
+    /// here ([`crate::call::wire::Wants`]). The ask holds for
+    /// [`WANT_HOLDS_MS`]. A node that does not relay, a stream of its own
+    /// (that is offered to every member anyway), a stream it holds no binding
+    /// of, and an ask that has passed too many members are left unanswered:
+    /// the asker asks another. Too many: the one who shows the stream may sit
+    /// `max_depth` below the publisher, a member that takes an ask of `hops`
+    /// sits `hops + 1` above it and at least one below the publisher.
+    pub(super) fn on_wants(&mut self, from: MemberIx, stream: StreamId, hops: u8) {
+        let now = self.now_ms();
+        let takes = self.relay_capable
+            && !self.is_own(stream)
+            && self.bound_publisher.contains_key(&stream)
+            && self.peers.contains(&from)
+            && self.members.contains(&from)
+            && hops.saturating_add(2) <= self.cfg.max_depth;
+        if !takes {
+            self.label(super::labels::ALM_WANT_LEFT);
+            return;
+        }
+        self.label(super::labels::ALM_WANT_TAKEN);
+        let e = self
+            .wanted_by
+            .entry(stream)
+            .or_default()
+            .entry(from)
+            .or_insert(Want {
+                until: 0,
+                hops,
+                offered: false,
+            });
+        e.until = now.saturating_add(WANT_HOLDS_MS);
+        e.hops = hops;
+    }
+
+    /// How many members an ask of this node for `stream` has passed: none if
+    /// its own viewer shows the stream, otherwise one more than the ask it
+    /// asks on for. `None`: nobody could take an ask that has passed so many
+    /// ([`Self::on_wants`]), so it asks nobody.
+    fn want_hops(&self, stream: StreamId) -> Option<u8> {
+        let hops = if self.declined.contains(&stream) {
+            self.wanted_by
+                .get(&stream)
+                .and_then(|w| {
+                    w.values()
+                        .filter(|x| x.until > self.now)
+                        .map(|x| x.hops)
+                        .min()
+                })
+                .map_or(1, |h| h.saturating_add(1))
+        } else {
+            0
+        };
+        (hops.saturating_add(2) <= self.cfg.max_depth).then_some(hops)
+    }
+
+    /// Whom to ask to take `stream`, the `sent`-th time. Never the publisher
+    /// (it offers its stream to every member it has a link to), never a member
+    /// that asks this node for the same stream, and never an end that did not
+    /// say its asks are whole, which does not know the ask.
+    ///
+    /// Of the others, in a call of more than one cell: the neighbours that lie
+    /// nearer the publisher than this node, the nearest first, and of those
+    /// equally near the one this node takes the fewest streams from. A viewer
+    /// that shows many streams spreads them over the members next to it so,
+    /// and does not take them all from the one its links name first. Where
+    /// there is none, or in a call of one cell: the members the binding came
+    /// from, in the order they sent it, and failing those any neighbour. One
+    /// that is left gets no answer, so after two asks the next of the list is
+    /// asked; not after one, or a viewer would have two members take a stream
+    /// that the first was about to give it.
+    fn want_target(&self, stream: StreamId, sent: u32) -> Option<MemberIx> {
+        let publisher = self.publisher_of.get(&stream).copied();
+        let asked_me = self.wanted_by.get(&stream);
+        let ok = |m: &MemberIx| {
+            self.peers.contains(m)
+                && self.members.contains(m)
+                && self.asks_whole.contains(m)
+                && Some(*m) != publisher
+                && !asked_me.is_some_and(|w| w.get(m).is_some_and(|x| x.until > self.now))
+        };
+        let mut list: Vec<MemberIx> = Vec::new();
+        if let Some(near) = publisher.and_then(|p| self.toward.get(&p)) {
+            let mut load: BTreeMap<MemberIx, usize> = BTreeMap::new();
+            let taken = self.sels.values().filter_map(|s| s.primary().copied());
+            let asked = self.asking.values().filter_map(|a| a.to);
+            for m in taken.chain(asked) {
+                *load.entry(m).or_insert(0) += 1;
+            }
+            let mut by: Vec<(u8, usize, MemberIx)> = near
+                .iter()
+                .filter(|(_, m)| ok(m))
+                .map(|(hops, m)| (*hops, load.get(m).copied().unwrap_or(0), *m))
+                .collect();
+            by.sort_unstable();
+            list = by.into_iter().map(|(_, _, m)| m).collect();
+        }
+        if list.is_empty() {
+            list = self
+                .via
+                .get(&stream)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|m| ok(m))
+                .collect();
+        }
+        if list.is_empty() {
+            list = self.peers.iter().copied().filter(|m| ok(m)).collect();
+        }
+        let at = usize::try_from(sent / 2).unwrap_or(0) % list.len().max(1);
+        list.get(at).copied()
+    }
+
+    /// The neighbours that lie nearer each member than this node, by the
+    /// call's cut ([`TreeIn::Toward`]).
+    pub(super) fn set_toward(&mut self, toward: BTreeMap<MemberIx, Vec<(u8, MemberIx)>>) {
+        self.toward = toward;
+    }
+
+    /// The asks to send since the last call: `(to, stream, hops)`.
+    pub(super) fn take_wants(&mut self) -> Vec<(MemberIx, StreamId, u8)> {
+        std::mem::take(&mut self.wants_out)
     }
 
     /// 45.3 (R31 SelfStamp) — whether this node is withholding any of its
@@ -1419,6 +1666,12 @@ impl AlmState {
             relay_capable: _,
             layer_requests: _,
             told_publisher: _,
+            wanted_by,
+            via,
+            asking,
+            linked_at,
+            toward,
+            wants_out,
             egress: _,
             stale_seen: _,
             own_stamp: _,
@@ -1489,6 +1742,21 @@ impl AlmState {
         renumber_pairs(asked, &to);
         renumber_pairs(readings, &to);
         pending_out.retain_mut(|o| to(&o.to).map(|n| o.to = n).is_some());
+        for w in wanted_by.values_mut() {
+            renumber_keys(w, &to);
+        }
+        for v in via.values_mut() {
+            *v = v.iter().filter_map(to).collect();
+        }
+        renumber_keys(linked_at, &to);
+        renumber_keys(toward, &to);
+        for v in toward.values_mut() {
+            v.retain_mut(|(_, m)| to(m).map(|n| *m = n).is_some());
+        }
+        for a in asking.values_mut() {
+            a.to = a.to.as_ref().and_then(&to);
+        }
+        wants_out.retain_mut(|(m, _, _)| to(m).map(|n| *m = n).is_some());
         for (_, p) in parent_moves {
             *p = p.as_ref().and_then(to);
         }
@@ -1497,6 +1765,20 @@ impl AlmState {
     /// The room's roster (both sides: selectors and admissions).
     pub(super) fn set_members(&mut self, members: &[MemberIx]) {
         self.members = members.to_vec();
+        let deep = depth_of(members.len());
+        if self.cfg.max_depth != deep {
+            self.cfg.max_depth = deep;
+            self.own.set_max_depth(deep);
+            for (a, _) in self.shares.values_mut() {
+                a.set_max_depth(deep);
+            }
+            for a in self.relays.values_mut() {
+                a.set_max_depth(deep);
+            }
+            for s in self.sels.values_mut() {
+                s.set_max_depth(deep);
+            }
+        }
         self.own.set_members(members.iter().copied());
         for (a, _) in self.shares.values_mut() {
             a.set_members(members.iter().copied());
@@ -1581,6 +1863,8 @@ impl AlmState {
         // A new link: what the member said of its asks on the old one it says
         // again on this one.
         self.asks_whole.remove(&peer);
+        let now = self.now_ms();
+        self.linked_at.insert(peer, now);
         if !self.peers.insert(peer) {
             let again: Vec<(StreamId, Role)> = self
                 .sels
@@ -1596,7 +1880,6 @@ impl AlmState {
             return;
         }
         if self.members.contains(&peer) {
-            let now = self.now_ms();
             let unheld: Vec<StreamId> = self
                 .own_admissions()
                 .filter(|(_, a)| a.role_of(&peer).is_none())
@@ -1614,6 +1897,13 @@ impl AlmState {
         // What it said of its asks it said on those links; a new one says it again.
         self.asks_whole.remove(&peer);
         self.asked.retain(|(_, p), _| *p != peer);
+        for w in self.wanted_by.values_mut() {
+            w.remove(&peer);
+        }
+        for v in self.via.values_mut() {
+            v.retain(|p| *p != peer);
+        }
+        self.linked_at.remove(&peer);
         self.on_parent_link_down(peer);
         self.on_child_link_down(peer);
     }
@@ -1840,6 +2130,14 @@ impl AlmState {
     /// [`Self::own_exclude`] for one of this node's own streams, by that
     /// stream's own admission. A stream this node does not publish excludes
     /// every leg.
+    ///
+    /// In a call of one cell a member that has not chosen a parent is sent the
+    /// stream for the provisional window, so that its first chunks are there
+    /// while its selector learns of the stream. In a larger call that is a
+    /// copy for each of the twenty links or more a publisher has, whatever its
+    /// uplink takes, and most of them go to members that take the stream from
+    /// a relay or do not show it. There a member is sent a stream once it has
+    /// asked for it and was admitted, and not before.
     pub(super) fn own_exclude_on(
         &self,
         stream: StreamId,
@@ -1848,15 +2146,18 @@ impl AlmState {
     ) -> Vec<MemberIx> {
         let now = self.now_ms();
         let adm = self.own_admission(stream);
+        let asked_only = many_cells(self.members.len());
         legs.iter()
             .filter(|p| {
                 let Some(adm) = adm else {
                     return true;
                 };
                 let bridged = || {
-                    self.provisional
-                        .get(&(stream, **p))
-                        .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS)
+                    !asked_only
+                        && self
+                            .provisional
+                            .get(&(stream, **p))
+                            .is_some_and(|t| now.saturating_sub(*t) < PROVISIONAL_MS)
                 };
                 match adm.role_of(p) {
                     Some(Role::Primary) => false,
@@ -2811,6 +3112,12 @@ impl AlmState {
             out.extend(shed);
         }
 
+        // A neighbour's ask that was not said again has ended.
+        self.wanted_by.retain(|_, w| {
+            w.retain(|_, x| x.until > now);
+            !w.is_empty()
+        });
+
         // C4/C6 per stream; the relay's upstream view is refreshed after
         // every decision (the simultaneous-failover loop).
         let streams: Vec<StreamId> = self.sels.keys().copied().collect();
@@ -2871,7 +3178,77 @@ impl AlmState {
             let sel = &self.sels[&s];
             let primary = sel.primary().copied();
             let standby = sel.standby().copied();
+            let asked = sel.primary_pending();
             self.ensure_relay(s);
+            // A stream that is needed here and that nobody offers: a
+            // neighbour toward its publisher is asked to take it.
+            if wanted && primary.is_none() && !asked {
+                let a = self.asking.entry(s).or_insert(Asking {
+                    since: now,
+                    last: 0,
+                    sent: 0,
+                    to: None,
+                });
+                let (since, last, sent) = (a.since, a.last, a.sent);
+                let near = self
+                    .publisher_of
+                    .get(&s)
+                    .is_some_and(|p| self.peers.contains(p));
+                // One that takes it for a neighbour has been waited for already.
+                let wait = if near {
+                    OFFER_EVERY_MS + WANT_AFTER_MS
+                } else if self.declined.contains(&s) {
+                    0
+                } else {
+                    WANT_AFTER_MS
+                };
+                let due = now.saturating_sub(since) >= wait
+                    && (last == 0 || now.saturating_sub(last) >= WANT_EVERY_MS);
+                if due {
+                    if let (Some(hops), Some(to)) = (self.want_hops(s), self.want_target(s, sent)) {
+                        self.wants_out.push((to, s, hops));
+                        self.label(super::labels::ALM_WANT_SENT);
+                        if let Some(a) = self.asking.get_mut(&s) {
+                            a.last = now.max(1);
+                            a.sent = sent.saturating_add(1);
+                            a.to = Some(to);
+                        }
+                    }
+                }
+            } else {
+                self.asking.remove(&s);
+            }
+            // And a neighbour that asked for it is offered it as soon as it
+            // can be had here, and not at the next offer period.
+            let waiting: Vec<MemberIx> = self
+                .wanted_by
+                .get(&s)
+                .into_iter()
+                .flatten()
+                .filter(|(m, x)| !x.offered && self.peers.contains(*m))
+                .map(|(m, _)| *m)
+                .collect();
+            if !waiting.is_empty() && self.relay_capable && !self.uplink_stall && !self.relay_hold {
+                if let Some(a) = self.relays.get(&s).filter(|a| a.forwarding()) {
+                    let mut o = a.offer();
+                    let rate = self.rates.get(&s).cloned().unwrap_or_default();
+                    o.headroom_bps = self.nominal(o.headroom_bps, &rate);
+                    o.forwarder_headroom_bps = self.nominal(o.forwarder_headroom_bps, &rate);
+                    let above = o.ancestry.clone();
+                    let frame = self.offer_frame(s, o);
+                    for m in waiting {
+                        if !above.contains(&m) {
+                            out.push(Outgoing {
+                                to: m,
+                                frame: frame.clone(),
+                            });
+                        }
+                        if let Some(x) = self.wanted_by.get_mut(&s).and_then(|w| w.get_mut(&m)) {
+                            x.offered = true;
+                        }
+                    }
+                }
+            }
             if self.last_primary.get(&s) != Some(&primary) {
                 if self.last_primary.get(&s).is_some_and(Option::is_some) {
                     self.label(super::labels::ALM_PARENT_CHANGE);
@@ -2880,12 +3257,16 @@ impl AlmState {
                 self.parent_moves.push((s, primary));
             }
             // The publisher keeps sending a C3 member that has not chosen
-            // (the join gap): tell it once this node chose another parent.
+            // (the join gap): tell it once this node chose another parent. In
+            // a call larger than one cell most members have no link to a
+            // publisher and are sent nothing unasked: there it is told only
+            // over a link that stands, and none is asked for to tell it.
             if let (Some(p), Some(publisher)) = (&primary, self.publisher_of.get(&s).copied()) {
                 let uses_publisher = *p == publisher || standby.as_ref() == Some(&publisher);
+                let reach = self.peers.contains(&publisher) || !many_cells(self.members.len());
                 if uses_publisher {
                     self.told_publisher.remove(&s);
-                } else if self.told_publisher.insert(s) {
+                } else if reach && self.told_publisher.insert(s) {
                     out.push(Outgoing {
                         to: publisher,
                         frame: frame(
@@ -3024,7 +3405,11 @@ impl AlmState {
                     .chain(
                         relay_offers
                             .iter()
-                            .filter(|(_, skip, _)| !skip.contains(peer))
+                            .filter(|(s, skip, f)| {
+                                !skip.contains(peer)
+                                    && self.reads_offer(peer, f)
+                                    && self.offers_to(*s, peer)
+                            })
                             .map(|(_, _, f)| f),
                     )
                     .collect();
@@ -3042,7 +3427,7 @@ impl AlmState {
                 // offers: its own while backlogged; a relay's, byte for
                 // byte, the latest it verified of each stream it offers.
                 for (s, skip, _) in &relay_offers {
-                    if skip.contains(peer) {
+                    if skip.contains(peer) || !self.offers_to(*s, peer) {
                         continue;
                     }
                     if let Some(f) = self.relayed_stamp_to_forward(*s, now) {
@@ -3151,6 +3536,38 @@ impl AlmState {
 
     /// `o` as the OFFER frame of `stream`: the policy bit (this node offers
     /// to relay) and the age of the uplink estimate its headroom came from.
+    /// Whether the stream `s`, which this node passes on, is offered to `peer`.
+    /// A stream this node's own viewer shows is offered to every member it has
+    /// a link to. One that it takes only for others is offered to those who
+    /// take it from here and to those who asked for it, and to an end of a
+    /// build that cannot ask; anybody else who needs it asks. A member that
+    /// passes on forty streams for one viewer would otherwise offer each of
+    /// them to each of its twenty links every second.
+    fn offers_to(&self, s: StreamId, peer: &MemberIx) -> bool {
+        !self.declined.contains(&s)
+            || !self.asks_whole.contains(peer)
+            || self
+                .relays
+                .get(&s)
+                .is_some_and(|a| a.role_of(peer).is_some())
+            || self
+                .wanted_by
+                .get(&s)
+                .is_some_and(|w| w.get(peer).is_some_and(|x| x.until > self.now))
+    }
+
+    /// Whether `peer` reads the OFFER `f`. An end that did not say its asks are
+    /// whole is of a build that refuses one of more than three ancestors, and
+    /// that takes no stream deeper than 3 either.
+    fn reads_offer(&self, peer: &MemberIx, f: &CallFrameOwned) -> bool {
+        match f {
+            CallFrameOwned::Offer(o) => {
+                o.ancestors.len() <= MAX_ANCESTORS_47 || self.asks_whole.contains(peer)
+            }
+            _ => true,
+        }
+    }
+
     fn offer_frame(&self, stream: StreamId, o: super::Offer<MemberIx>) -> CallFrameOwned {
         let mut f = frame(&self.hashes, stream, &ControlMsg::Offer(o));
         if let CallFrameOwned::Offer(w) = &mut f {
@@ -3556,6 +3973,28 @@ pub enum TreeIn<'a> {
     /// The member's end said that what it asks for on a SUBSCRIBE is the most
     /// that it and its listeners need ([`crate::call::wire::Carries`]).
     AsksWhole(MemberIx),
+    /// `from` asks this node to take `stream`, so that it can take the stream
+    /// from here ([`crate::call::wire::Wants`]).
+    Wants {
+        /// Who asks.
+        from: MemberIx,
+        /// The stream.
+        stream: StreamId,
+        /// How many members the ask has passed.
+        hops: u8,
+    },
+    /// For each member of the call, the members this node links to by the
+    /// call's cut ([`crate::call::cut`]) that lie nearer to it than this node
+    /// does, each with how many links from it. Whom to ask for a stream of
+    /// that member. Empty in a call of one cell.
+    Toward(BTreeMap<MemberIx, Vec<(u8, MemberIx)>>),
+    /// The binding of `stream` came from `from`: a way toward its publisher.
+    Via {
+        /// The stream.
+        stream: StreamId,
+        /// The member that sent the binding.
+        from: MemberIx,
+    },
     /// This node's viewer takes `stream` or not. A stream it does not take
     /// is still carried for those who take it from here, and left when
     /// nobody does.
@@ -3626,6 +4065,16 @@ pub enum TreeOut {
         cause: crate::call::tree::labels::FailoverCause,
         /// How long.
         gap: Duration,
+    },
+    /// Ask `to` to take `stream`, so that this node can take it from there
+    /// ([`crate::call::wire::Wants`]).
+    Want {
+        /// The member.
+        to: MemberIx,
+        /// The stream.
+        stream: StreamId,
+        /// How many members the ask has passed.
+        hops: u8,
     },
     /// Something for the host.
     Event(TreeEvent),
@@ -3822,6 +4271,9 @@ impl RoomTree {
                 Self::send(out, frames);
             }
             TreeIn::AsksWhole(m) => self.st.note_asks_whole(m),
+            TreeIn::Wants { from, stream, hops } => self.st.on_wants(from, stream, hops),
+            TreeIn::Via { stream, from } => self.st.note_via(stream, from),
+            TreeIn::Toward(t) => self.st.set_toward(t),
             TreeIn::Shown { stream, on } => self.st.set_declined(stream, !on),
             TreeIn::OwnStamp(f) => self.st.set_own_stamp(f),
             TreeIn::SendFailed { to, stream, frame } => {
@@ -3877,6 +4329,12 @@ impl RoomTree {
         self.st.book_decisions();
         out.extend(self.st.labels.drain(..).map(TreeOut::Count));
         out.extend(self.st.events.drain(..).map(TreeOut::Event));
+        out.extend(
+            self.st
+                .take_wants()
+                .into_iter()
+                .map(|(to, stream, hops)| TreeOut::Want { to, stream, hops }),
+        );
         out.extend(
             self.st
                 .parent_moves
@@ -4277,6 +4735,30 @@ mod tests {
         a.provisional.insert((a.own_stream, C), 0);
         a.now = PROVISIONAL_MS + 1;
         assert_eq!(a.own_exclude(&legs, false), vec![C]);
+    }
+
+    /// In a call larger than one cell nobody is sent a stream it has not asked
+    /// for. A publishes to 17 members and has links to two of them: neither
+    /// is sent its stream while it has not chosen. In a call of 16 both are,
+    /// for the provisional window.
+    ///
+    /// Would catch: the join gap of a small call bridged in a large one, where
+    /// a phone with twenty links sends twenty copies up a line that takes one.
+    #[test]
+    fn a_large_call_sends_a_stream_to_those_who_asked() {
+        for (members, sent_unasked) in [(16u32, true), (17, false)] {
+            let all: Vec<MemberIx> = (0..members).collect();
+            let mut a = test_node(A, s(1), &all, false, 1);
+            a.on_peer_up(B);
+            a.on_peer_up(C);
+            let legs = vec![B, C];
+            assert_eq!(
+                a.own_exclude(&legs, false).is_empty(),
+                sent_unasked,
+                "{members} members"
+            );
+            assert_eq!(a.cfg.max_depth, if sent_unasked { 3 } else { 5 });
+        }
     }
 
     /// v45 — a share is a parent-0 admission of its own: B subscribes to

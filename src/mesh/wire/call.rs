@@ -950,11 +950,34 @@ impl Turn {
     }
 }
 
+/// Whom `me` asks for a media link in a call of `attendees`. In a call of one
+/// cell that is every attendee. In a larger one it is the members of its own
+/// cell and a few of every other part of the call
+/// ([`crate::call::cut::Plan`]): every node cuts the same list the same way, so
+/// a link is wanted at both of its ends, and a stream whose publisher is not
+/// among them is asked for along these links (`crate::call::wire::Wants`).
+/// An end that wants a link to this node alone still gets it: a media link
+/// from a member on the roster is accepted.
+fn planned_links(me: &PeerRef, attendees: &[PeerRef]) -> HashSet<PeerRef> {
+    let others = || attendees.iter().filter(|p| *p != me).cloned();
+    if others().count() < crate::call::cut::CELL {
+        return others().collect();
+    }
+    let mut all: Vec<PeerRef> = attendees.to_vec();
+    all.push(me.clone());
+    crate::call::cut::Plan::of(&all)
+        .links_of(me)
+        .into_iter()
+        .collect()
+}
+
 struct Active {
     call: Call,
     room: RoomRef,
     roster: Roster,
     attendees: Vec<PeerRef>,
+    /// Whom this node links to among them ([`planned_links`]).
+    planned: HashSet<PeerRef>,
     asker_roster: Arc<Mutex<Roster>>,
     gate: Gate,
     /// Which start this is: a call id may be joined again.
@@ -1115,15 +1138,16 @@ impl CallWire {
         *lock(&self.shared.groups) = Some(groups);
     }
 
-    /// Ask for a media link to each attendee (not this node) and release the
-    /// ones no longer named.
-    fn sync_media(&self, attendees: &[PeerRef], room: Option<&RoomRef>) {
+    /// Ask for a media link to each attendee this node links to
+    /// ([`planned_links`]) but those in `skip`, and release the ones no longer
+    /// wanted.
+    fn sync_media(&self, attendees: &[PeerRef], skip: &HashSet<PeerRef>, room: Option<&RoomRef>) {
         let Some(ml) = lock(&self.shared.media_links).clone() else {
             return;
         };
         let me = &self.shared.cfg.me;
-        let want: std::collections::HashSet<PeerRef> =
-            attendees.iter().filter(|p| *p != me).cloned().collect();
+        let mut want = planned_links(me, attendees);
+        want.retain(|p| !skip.contains(p));
         let gone: Vec<PeerRef> = {
             let mut have = lock(&self.shared.wanted);
             let gone = have.difference(&want).cloned().collect();
@@ -1558,6 +1582,7 @@ impl CallWire {
                 room: spec.room.clone(),
                 roster: spec.roster.clone(),
                 attendees: spec.attendees.clone(),
+                planned: planned_links(&self.shared.cfg.me, &spec.attendees),
                 asker_roster,
                 gate,
                 run,
@@ -1569,7 +1594,7 @@ impl CallWire {
         self.shared.roster_moved();
         // The media links are wanted once the roster is on the call: the
         // caller's standing is read off it.
-        self.sync_media(&attendees_now, Some(&room_now));
+        self.sync_media(&attendees_now, &HashSet::new(), Some(&room_now));
         // Links attributed before the call started are read now.
         self.take_turn();
         Ok(())
@@ -1721,7 +1746,7 @@ impl CallWire {
             return;
         }
         lock(&self.shared.control).clear();
-        self.sync_media(&[], None);
+        self.sync_media(&[], &HashSet::new(), None);
         drop(g);
     }
 
@@ -1926,7 +1951,7 @@ impl CallWire {
                     Some("other_call")
                 }
                 Some(h) => {
-                    if a.gate.other_call.remove(&rec.peer) && a.attendees.contains(&rec.peer) {
+                    if a.gate.other_call.remove(&rec.peer) && a.planned.contains(&rec.peer) {
                         turn.want.push(rec.peer.clone());
                     }
                     if v.state == CallGroupState::In && std::mem::take(&mut rec.asks) {
@@ -1958,7 +1983,7 @@ impl CallWire {
         }
         for m in &a.roster.members {
             if m.peer != self.shared.cfg.me
-                && a.attendees.contains(&m.peer)
+                && a.planned.contains(&m.peer)
                 && !a.gate.met.contains(&m.device)
                 && !a.gate.other_call.contains(&m.peer)
                 && v.leaves.iter().any(|l| l.device == m.device)
@@ -2553,24 +2578,20 @@ impl CallWire {
     /// # Errors
     /// [`CallWireError`].
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
-        let (call, room, wanted) = {
+        let (call, room, skip) = {
             let mut g = lock(&self.shared.state);
             let a = g.active.as_mut().ok_or(CallWireError::NoCall)?;
             if a.attendees != attendees {
                 // The host's word moved: a member that was in another call may
                 // be in this one now.
                 a.attendees.clone_from(&attendees);
+                a.planned = planned_links(&self.shared.cfg.me, &attendees);
                 a.gate.other_call.clear();
                 a.gate.looked.clear();
             }
-            let wanted: Vec<PeerRef> = attendees
-                .iter()
-                .filter(|p| !a.gate.other_call.contains(*p))
-                .cloned()
-                .collect();
-            (a.call.clone(), a.room.clone(), wanted)
+            (a.call.clone(), a.room.clone(), a.gate.other_call.clone())
         };
-        self.sync_media(&wanted, Some(&room));
+        self.sync_media(&attendees, &skip, Some(&room));
         let r = call.set_attendees(attendees).map_err(CallWireError::Call);
         self.shared.roster_moved();
         self.take_turn();
@@ -2590,7 +2611,7 @@ impl CallWire {
             a.gate.other_call.clear();
             (a.room.clone(), a.attendees.clone())
         };
-        self.sync_media(&wanted, Some(&room));
+        self.sync_media(&wanted, &HashSet::new(), Some(&room));
         self.take_turn();
     }
 
@@ -2627,7 +2648,7 @@ impl CallWire {
             });
         }
         if !backgrounded {
-            self.sync_media(&[], None);
+            self.sync_media(&[], &HashSet::new(), None);
         }
         r
     }

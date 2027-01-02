@@ -1132,24 +1132,31 @@ fn a_publisher_holds_four_streams_and_the_table_is_bounded() {
         install(&mut b, &sb, 0).unwrap();
     }
     assert_eq!(b.streams_held(), MAX_STREAMS_PER_PUBLISHER);
-    // Sixteen publishers fill the table; a seventeenth member's first stream is
-    // refused by name, and a full publisher still rolls its own.
+    // As many publishers as a call has attendees fill the table; the first
+    // stream of one more member is refused by name, and a full publisher still
+    // rolls its own.
     let mut b = Bindings::new(room());
-    let mut nonce = 0u8;
-    for member in 0..16u32 {
+    let members = u32::try_from(MAX_STREAMS / MAX_STREAMS_PER_PUBLISHER).unwrap();
+    let mut n = 0u64;
+    let mut nonce = || {
+        n += 1;
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&n.to_be_bytes());
+        b
+    };
+    for member in 0..members {
         for _ in 0..MAX_STREAMS_PER_PUBLISHER {
-            nonce = nonce.wrapping_add(1);
-            let sb = binding(A, [nonce; 32], 1, [9; 32]);
+            let sb = binding(A, nonce(), 1, [9; 32]);
             install(&mut b, &sb, member).unwrap();
         }
     }
     assert_eq!(b.streams_held(), MAX_STREAMS);
-    let extra = binding(A, [250; 32], 1, [9; 32]);
-    let e = install(&mut b, &extra, 16).unwrap_err();
+    let extra = binding(A, nonce(), 1, [9; 32]);
+    let e = install(&mut b, &extra, members).unwrap_err();
     assert_eq!(e, AuthError::TableFull);
     assert_eq!(e.token(), "av_binding_table_full");
     // A full publisher evicts its own oldest, so the table does not grow.
-    let again = binding(A, [251; 32], 1, [9; 32]);
+    let again = binding(A, nonce(), 1, [9; 32]);
     install(&mut b, &again, 3).unwrap();
     assert_eq!(b.streams_held(), MAX_STREAMS);
 }
@@ -1292,16 +1299,18 @@ fn a_waiting_binding_ends_by_the_answer_or_by_its_deadline() {
 }
 
 #[test]
-fn the_pending_table_holds_four_per_link_and_sixteen_per_call() {
+fn the_pending_table_is_bounded_per_link_and_per_call() {
     let mut b = Bindings::new(room());
-    let mk = |n: u8| {
-        binding("node-w", [n; 32], 1, [4; 32])
-            .sign(&key(7))
-            .unwrap()
+    let k = key(7);
+    let mk = |n: usize| {
+        let mut nonce = [0u8; 32];
+        nonce[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        binding("node-w", nonce, 1, [4; 32]).sign(&k).unwrap()
     };
-    // Four per link: the fifth on one link drops that link's oldest.
-    for n in 0..6u8 {
-        b.accept(u64::from(n), 1, &mk(n)).unwrap();
+    // A quarter of the call's per link: one more on that link drops the link's
+    // oldest.
+    for n in 0..BINDINGS_PENDING_PER_LINK + 2 {
+        b.accept(n as u64, 1, &mk(n)).unwrap();
         assert!(b.held_len() <= BINDINGS_PENDING_PER_LINK);
     }
     assert_eq!(b.held_len(), BINDINGS_PENDING_PER_LINK);
@@ -1311,14 +1320,20 @@ fn the_pending_table_holds_four_per_link_and_sixteen_per_call() {
         Some(2 + BINDING_HOLD_MS),
         "the oldest two went"
     );
-    // Sixteen per call across links.
+    // And as many as the call has streams, across links.
     let mut b = Bindings::new(room());
-    for n in 0..24u8 {
-        b.accept(u64::from(n), u64::from(n / 4), &mk(n)).unwrap();
+    let over = BINDINGS_PENDING_PER_LINK / 2;
+    for n in 0..BINDINGS_PENDING_PER_CALL + over {
+        b.accept(
+            n as u64,
+            (n / (BINDINGS_PENDING_PER_LINK / 2)) as u64,
+            &mk(n),
+        )
+        .unwrap();
         assert!(b.held_len() <= BINDINGS_PENDING_PER_CALL);
     }
     assert_eq!(b.held_len(), BINDINGS_PENDING_PER_CALL);
-    assert_eq!(b.counts().holds_dropped, 8);
+    assert_eq!(b.counts().holds_dropped, over as u64);
 }
 
 /// A binding is checked against everything that needs no store first: a

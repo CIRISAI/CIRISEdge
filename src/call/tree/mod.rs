@@ -173,6 +173,17 @@ pub struct ScoreWeights {
     pub stability: f64,
 }
 
+/// How deep a stream may be in a call of one cell, where every pair of members has
+/// a link ([`crate::call::cut::CELL`] members or fewer). It is what every node up to
+/// 47.11.2 holds to, in every call.
+pub const DEPTH_ONE_CELL: u8 = 3;
+/// How deep a stream may be in a larger call. There a member has links to its cell
+/// and to a few members of every other part, and two members are up to three links
+/// apart ([`crate::call::cut`]), so a stream that one member relays for a publisher
+/// next to it is four deep at the farthest. No node up to 47.11.2 attends such a
+/// call: it refuses a list of more than 16.
+pub const DEPTH_MANY_CELLS: u8 = 5;
+
 /// Every controller constant, so a stream class is a config and not a fork.
 // Independent knobs (admission on/off, jitter, idle-aware silence, direct
 // first), each a mutant or a deployment switch: not a mode enum in disguise.
@@ -289,7 +300,7 @@ impl ControllerConfig {
             down_hold_ms: 15_000,
             degraded_loss: 0.05,
             latency_budget_ms: 400,
-            max_depth: 3,
+            max_depth: DEPTH_ONE_CELL,
             idle_aware_silence: false,
             direct_first: false,
             weights: ScoreWeights {

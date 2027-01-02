@@ -46,10 +46,10 @@ use crate::store_port::PeerRef;
 
 /// Links a call receives on.
 pub const MAX_LINKS: usize = 64;
-/// Streams a call routes.
-pub const MAX_ROUTES: usize = 64;
-/// Children one stream forwards to.
-pub const MAX_CHILDREN: usize = 15;
+/// Streams a call routes: every stream it may hold a binding of.
+pub const MAX_ROUTES: usize = super::auth::MAX_STREAMS;
+/// Children one stream forwards to: at most every link.
+pub const MAX_CHILDREN: usize = MAX_LINKS;
 /// Member names the call can resolve.
 pub const MAX_PEERS: usize = 256;
 /// Frames waiting for the host. When the host is behind the oldest is dropped.
@@ -60,9 +60,9 @@ pub const MAX_BUFFER_PER_STREAM: usize = 2_048;
 /// Media bytes the windows of all streams hold.
 pub const MAX_BUFFER_BYTES: usize = 32 << 20;
 /// Windows held: one for each kind of each stream.
-pub const MAX_STREAM_WINDOWS: usize = 128;
+pub const MAX_STREAM_WINDOWS: usize = 2 * MAX_ROUTES;
 /// Age floors held, one per `(stream, epoch)`.
-pub const MAX_FLOORS: usize = 128;
+pub const MAX_FLOORS: usize = 2 * MAX_ROUTES;
 /// An age floor is the least delay of the last one to two of these. A clock
 /// that runs off, or a line that has become slower, is in it soon.
 pub const FLOOR_WINDOW_MS: u64 = 10_000;

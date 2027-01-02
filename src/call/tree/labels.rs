@@ -78,6 +78,16 @@ pub const ALM_SOUND_ALONE: &str = "alm_sound_alone";
 /// Make-before-break primary change (ALM C4).
 pub const ALM_SWITCH: &str = "alm_switch";
 
+/// Count: a neighbour's ask to take a stream was left unanswered (this node does
+/// not relay, holds no binding of the stream, publishes it itself, or the ask
+/// had passed as many members as a stream may be deep).
+pub const ALM_WANT_LEFT: &str = "alm_want_left";
+/// Count: this node asked a neighbour to take a stream that it needs and that
+/// nobody offers it.
+pub const ALM_WANT_SENT: &str = "alm_want_sent";
+/// Count: a neighbour's ask to take a stream was taken up, or said again.
+pub const ALM_WANT_TAKEN: &str = "alm_want_taken";
+
 /// G8 — this node's uplink stalled: its legs' Channels held messages
 /// unproved past `UPLINK_STALL_MS` on two legs or more. Counted on the rise.
 pub const ALM_UPLINK_STALL: &str = "alm_uplink_stall";

@@ -181,6 +181,22 @@ A 48 node and a 47 node work together. Nothing that a 47 node reads has changed.
   parent that obeyed it would starve whoever takes the stream from it.
 - **`LooksAt`**, call control kind `0x0D`, tells the end a stream comes from that this viewer looks at
   it. It goes on the link's sealed channel to that end and to nobody else.
+- **`Wants`**, call control kind `0x0E`, asks the end that gets it to take a stream, so that the
+  sender can take it from there. A viewer sends it when it shows a stream and nobody it has a link to
+  offers it; the end that takes the stream then offers it and is asked for it like any parent. It
+  carries the stream and how many members the ask has passed, holds for 3.5 s and is said again every
+  second while it is needed. It goes only to an end that said the second bit of `Carries`; that bit
+  now also says "I know `Wants`, and I read an OFFER of four ancestors". A node up to 47.11.2 is
+  never sent it. Such a node cannot ask, so a 48 node that relays and has a link to one keeps every
+  stream of the call and offers it, as a 47 node does.
+- A node that does not show a stream and passes it on to nobody leaves it: it tells its parents, and
+  they stop sending it. A 47 node took every stream of the call and dropped what it did not show.
+- In a call of more than 16 a stream may be five deep and an OFFER names up to four ancestors; a node
+  is sent a stream only after it asked for it; and a node asks for links to the members of its cell
+  and to two of every other part of the call, not to everybody (`call::cut`). In a call of 16 or
+  fewer all three are as they were: three deep, three ancestors, the whole stream to a member that
+  has not chosen a parent yet, and a link for every pair. A 47 node refuses a list of more than 16
+  attendees, so it is in no call where these differ.
 - A stream names what it is in its own sealed first bytes: `CBST` (a file's pieces), `CFRS` (a link's
   bulk frames), `CPIC` (a picture). Anything else is refused unread, and the link stays up.
 - No stream on a link whose handshake is not over, on a shaped link, or across a promotion.

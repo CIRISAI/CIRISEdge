@@ -126,7 +126,26 @@ struct Node {
     kept: Vec<crate::call::kept::Kept>,
     /// Every unit the core offered the pacer, as it went out.
     paced: Vec<Arc<[u8]>>,
+    /// What this node's host shows. `None`: every stream, whole, as a host that
+    /// says nothing.
+    view: Option<View>,
+    /// This node's uplink carries so many bits a second, and what is over waits in
+    /// a queue of [`LINE_QUEUE_MS`] or is dropped. `None`: no limit.
+    line_bps: Option<u64>,
+    /// When the uplink has sent what it holds (microseconds).
+    line_free_us: u64,
 }
+
+/// What a node's host shows: the streams of the members named, each at most at
+/// `cap`. It unsubscribes from every other stream as soon as that is bound.
+#[derive(Clone)]
+struct View {
+    shown: Option<BTreeSet<String>>,
+    cap: Option<LayerPolicy>,
+}
+
+/// The longest an uplink with a limit holds a datagram back, in milliseconds.
+const LINE_QUEUE_MS: u64 = 600;
 
 /// What the harness does with a media datagram.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,6 +175,18 @@ struct Net {
     picture_links: BTreeSet<(usize, usize)>,
     /// Every chunk that went as a stream, `(from, to, its picture, its mark)`.
     units: Vec<(usize, usize, PictureKey, PictureMark)>,
+    /// A run too large to write everything down: `controls`, `datagrams`, `units`
+    /// and what was paced stay empty, and the counts below are kept.
+    quiet: bool,
+    /// Control messages a node sent.
+    controls_of: BTreeMap<usize, u64>,
+    /// The same by the message's kind (its second byte).
+    controls_kind: BTreeMap<(usize, u8), u64>,
+    /// Media datagrams by `(from, to, stream)`: how many, their bytes, and the
+    /// bytes of those above the base layer.
+    media: BTreeMap<(usize, usize, StreamId), (u64, u64, u64)>,
+    /// To whom a node sent a stream's datagrams in each second of the run.
+    copies: BTreeMap<(usize, StreamId, u64), BTreeSet<usize>>,
 }
 
 impl Net {
@@ -198,6 +229,9 @@ impl Net {
                 relay_only_streams: false,
                 kept: Vec::new(),
                 paced: Vec::new(),
+                view: None,
+                line_bps: None,
+                line_free_us: 0,
             });
         }
         Self {
@@ -211,6 +245,11 @@ impl Net {
             datagrams: Vec::new(),
             picture_links: BTreeSet::new(),
             units: Vec::new(),
+            quiet: false,
+            controls_of: BTreeMap::new(),
+            controls_kind: BTreeMap::new(),
+            media: BTreeMap::new(),
+            copies: BTreeMap::new(),
         }
     }
 
@@ -302,7 +341,9 @@ impl Net {
         for o in outs {
             match o {
                 CoreOut::Pace(unit) => {
-                    self.nodes[node].paced.push(Arc::clone(&unit.bytes));
+                    if !self.quiet {
+                        self.nodes[node].paced.push(Arc::clone(&unit.bytes));
+                    }
                     let Some(to) = self.dest_of(node, unit.link) else {
                         continue;
                     };
@@ -312,7 +353,9 @@ impl Net {
                         .filter(|_| self.picture_links.contains(&(node, to)))
                     {
                         let key = PictureKey::of_unit(&unit.bytes).expect("a chunk");
-                        self.units.push((node, to, key, mark));
+                        if !self.quiet {
+                            self.units.push((node, to, key, mark));
+                        }
                         self.queue.push_back(Packet {
                             at: self.now,
                             to,
@@ -353,8 +396,37 @@ impl Net {
                     };
                     if let Some((s, d)) = sent {
                         let to_ix = self.ix_at(node, to).expect("on the roster");
-                        self.datagrams.push((node, to, s, d.clone()));
-                        let fate = (self.filter)(node, to, &d);
+                        if !self.quiet {
+                            self.datagrams.push((node, to, s, d.clone()));
+                        }
+                        if let Ok(c) = crate::call::wire::parse_chunk(&d) {
+                            let h = c.header;
+                            let e = self.media.entry((node, to, h.stream)).or_default();
+                            e.0 += 1;
+                            e.1 += d.len() as u64;
+                            if h.layer != Layer::BASE {
+                                e.2 += d.len() as u64;
+                            }
+                            let second = (self.now - T0) / 1_000;
+                            self.copies
+                                .entry((node, h.stream, second))
+                                .or_default()
+                                .insert(to);
+                        }
+                        let fate = match self.nodes[node].line_bps {
+                            Some(bps) => {
+                                let now_us = self.now * 1_000;
+                                let free = self.nodes[node].line_free_us.max(now_us);
+                                if (free - now_us) / 1_000 > LINE_QUEUE_MS {
+                                    Fate::Drop
+                                } else {
+                                    let done = free + d.len() as u64 * 8_000_000 / bps;
+                                    self.nodes[node].line_free_us = done;
+                                    Fate::Delay((done - now_us) / 1_000)
+                                }
+                            }
+                            None => (self.filter)(node, to, &d),
+                        };
                         let bytes = u64::try_from(unit.wire_bytes).unwrap_or(0);
                         let (at, deliver) = match fate {
                             Fate::Deliver => (self.now, true),
@@ -398,7 +470,12 @@ impl Net {
                     if old && crate::call::wire::Carries::decode(&bytes).is_some() {
                         continue;
                     }
-                    self.controls.push((node, dst, bytes.clone()));
+                    *self.controls_of.entry(node).or_default() += 1;
+                    let kind = bytes.get(1).copied().unwrap_or(0);
+                    *self.controls_kind.entry((node, kind)).or_default() += 1;
+                    if !self.quiet {
+                        self.controls.push((node, dst, bytes.clone()));
+                    }
                     let from = node;
                     self.queue.push_back(Packet {
                         at: self.now,
@@ -408,11 +485,33 @@ impl Net {
                 }
                 CoreOut::Frame(f) => self.nodes[node].frames.push(f),
                 CoreOut::Event(e) => {
-                    if let CallEvent::TrackBound { stream, .. } = &e {
+                    if let CallEvent::TrackBound {
+                        stream, publisher, ..
+                    } = &e
+                    {
+                        let stream = *stream;
                         if self.nodes[node].relay_only_streams {
-                            let stream = *stream;
                             self.nodes[node].events.push(e);
                             self.host(node, HostCmd::Unsubscribe { stream });
+                            continue;
+                        }
+                        if let Some(view) = self.nodes[node].view.clone() {
+                            let shown = view
+                                .shown
+                                .as_ref()
+                                .is_none_or(|s| s.contains(publisher.0.as_ref()));
+                            self.nodes[node].events.push(e);
+                            if shown {
+                                self.host(
+                                    node,
+                                    HostCmd::Subscribe {
+                                        stream,
+                                        cap: view.cap,
+                                    },
+                                );
+                            } else {
+                                self.host(node, HostCmd::Unsubscribe { stream });
+                            }
                             continue;
                         }
                     }
@@ -540,16 +639,34 @@ impl Net {
             if self.now.is_multiple_of(250) {
                 for i in 0..self.nodes.len() {
                     let capped = self.nodes[i].capped;
-                    self.input(
-                        i,
-                        CoreIn::Estimate {
+                    // What stands in the queue of an uplink with a limit.
+                    let stands = self.nodes[i]
+                        .line_bps
+                        .map(|_| (self.nodes[i].line_free_us / 1_000).saturating_sub(self.now));
+                    let estimate = match (self.nodes[i].line_bps, stands) {
+                        #[allow(clippy::cast_precision_loss)]
+                        (Some(bps), Some(ms)) => CoreIn::Estimate {
+                            rate_bps: Some(bps as f64),
+                            media_bps: Some(bps as f64 * 0.85),
+                            stall: ms >= 400,
+                            backlog_ms: Some(ms),
+                            estimate_age_ms: 0,
+                        },
+                        _ => CoreIn::Estimate {
                             rate_bps: capped.then_some(300_000.0),
                             media_bps: capped.then_some(250_000.0),
                             stall: capped,
                             backlog_ms: capped.then_some(300),
                             estimate_age_ms: 0,
                         },
-                    );
+                    };
+                    self.input(i, estimate);
+                    #[allow(clippy::cast_precision_loss)]
+                    let queue_ms = match stands {
+                        Some(ms) => ms as f64,
+                        None if capped => 400.0,
+                        None => 0.0,
+                    };
                     let peers: Vec<usize> = self.nodes[i].tx.keys().copied().collect();
                     for p in peers {
                         let Some(m) = self.ix_at(i, p) else {
@@ -559,7 +676,7 @@ impl Net {
                             i,
                             CoreIn::Leg {
                                 m,
-                                queue_ms: if capped { 400.0 } else { 0.0 },
+                                queue_ms,
                                 busy: false,
                             },
                         );
@@ -779,8 +896,9 @@ fn the_roster_is_indexed_bytewise_by_thumbprint_and_every_member_agrees() {
 }
 
 /// Three members, the publisher's uplink capped: it keeps one direct child, the
-/// far member is relayed, and the relay holds NO stream key (it has no room keys
-/// at all and asks for no frames) yet the far member opens the media.
+/// far member, which has no link to the publisher, is relayed, and the relay
+/// holds NO stream key (it has no room keys at all and asks for no frames) yet
+/// the far member opens the media.
 /// `EnvelopeCost.NoUnverifiedForward`, `Tree` (a capped publisher is relayed).
 #[test]
 fn a_capped_publisher_is_relayed_and_the_relay_holds_no_stream_key() {
@@ -791,7 +909,11 @@ fn a_capped_publisher_is_relayed_and_the_relay_holds_no_stream_key() {
     );
     n.nodes[1].keys = FixedKeys::new();
     n.nodes[1].relay_only_streams = true;
-    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+    // Carol has no link to alice. With one she would be alice's one child
+    // herself, and bob, whose host shows nothing, would not take the stream at
+    // all: a stream nobody shows here is carried only for somebody who takes it
+    // from here (CIRISEdge#1322).
+    for (a, b) in [(0, 1), (1, 2)] {
         n.connect(a, b);
     }
     n.run(200);
@@ -2269,14 +2391,19 @@ fn the_viewers_look_is_told_to_the_source_alone_and_ranks_its_base_layer_first()
     assert_eq!(looks(&n).len(), 3);
 }
 
-/// A capped publisher whose pictures reach carol through bob; `reads` says
-/// who reads pictures as streams. The net, the stream, and what was sent.
+/// A capped publisher whose pictures reach carol, who has no link to it,
+/// through bob; `reads` says who reads pictures as streams. The net, the
+/// stream, and what was sent.
 fn relayed_pictures(reads: [bool; 3]) -> (Net, StreamId, Vec<Vec<u8>>) {
     let names = [("alice", 1), ("bob", 2), ("carol", 3)];
     let mut n = Net::new_reading(&names, &[true, true, false], 1, &reads);
     n.nodes[1].keys = FixedKeys::new();
     n.nodes[1].relay_only_streams = true;
-    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+    // Carol has no link to alice. With one she would be alice's one child
+    // herself, and bob, whose host shows nothing, would not take the stream at
+    // all: a stream nobody shows here is carried only for somebody who takes it
+    // from here (CIRISEdge#1322).
+    for (a, b) in [(0, 1), (1, 2)] {
         n.connect(a, b);
     }
     n.run(200);
@@ -2457,3 +2584,6 @@ fn a_lost_picture_of_the_base_layer_is_told_at_once() {
 
 #[path = "core_kept_tests.rs"]
 mod kept;
+
+#[path = "core_big_tests.rs"]
+mod big;

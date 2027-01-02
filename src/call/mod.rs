@@ -10,6 +10,7 @@
 //! - `keys`: the keys of a call's streams, by epoch.
 //! - `api`: the host-facing handle, a thin async driver over the core.
 //! - [`core`]: the call core, one pure core for a call.
+//! - [`cut`]: who links to whom in a call too large for every pair to be linked.
 //! - `auth`: source authentication of a stream's chunks.
 //! - `fragment`: frame fragmentation and reassembly.
 //! - `port`: the two small ports (`MediaOut`, `PaceIntake`) and the hop sender.
@@ -21,6 +22,7 @@
 pub mod api;
 pub mod auth;
 pub mod core;
+pub mod cut;
 pub mod fair;
 pub mod fragment;
 pub mod group;

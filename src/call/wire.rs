@@ -67,8 +67,13 @@ pub const MAX_BINDING_LEN: usize = 8192;
 const _: () = assert!(MAX_BINDING_LEN + CALL_PREFIX_LEN <= MAX_CALL_MESSAGE);
 /// Bytes of a backlog stamp.
 pub const STAMP_LEN: usize = 124;
-/// The most ancestors an OFFER names (depth is at most 3).
-pub const MAX_ANCESTORS: usize = 3;
+/// The most ancestors an OFFER names. A stream is at most 5 deep, in a call larger
+/// than one cell, and the member that offers it sits above its listener, so it has
+/// at most 4 above itself.
+pub const MAX_ANCESTORS: usize = 4;
+/// The most ancestors a node up to 47.11.2 reads; it refuses an OFFER with more. In a
+/// call it attends a stream is at most 3 deep, and no OFFER names more.
+pub const MAX_ANCESTORS_47: usize = 3;
 
 const KIND_BINDING: u8 = 0x01;
 const KIND_SUBSCRIBE: u8 = 0x02;
@@ -83,6 +88,7 @@ const KIND_CARRIES: u8 = 0x0A;
 const KIND_PICTURE_MISSING: u8 = 0x0B;
 const KIND_PICTURE_ROOM: u8 = 0x0C;
 const KIND_LOOKS_AT: u8 = 0x0D;
+const KIND_WANTS: u8 = 0x0E;
 /// [`Carries`]' flag: the sender reads a picture that comes as a stream.
 const CARRIES_PICTURE_STREAMS: u8 = 0x01;
 /// [`Carries`]' flag: the layers the sender asks for on a SUBSCRIBE are the most that
@@ -887,6 +893,55 @@ impl PictureRoom {
     }
 }
 
+/// Kind 0x0E: the sender needs `stream` and has nobody to take it from. It asks the end
+/// that gets this to take the stream, so that it can be taken from there: that end
+/// then offers it like any stream it passes on, and is asked for it like any parent.
+///
+/// The ask holds for a few seconds and is said again while it is needed. It goes toward
+/// the stream's publisher, to the member the stream's binding came from. `hops` is how
+/// many members the ask has passed: the one who shows the stream says 0, and a member
+/// that asks on for it says one more, so an ask that went round in a ring ends. It is
+/// sent only to an end whose [`Carries`] said that its asks are whole; any other would
+/// count it as a message of a kind it does not know. More after the two is for later,
+/// and ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wants {
+    /// The stream.
+    pub stream: StreamId,
+    /// How many members the ask has passed.
+    pub hops: u8,
+}
+
+impl Wants {
+    /// The message: `ver || kind || stream || hops`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(35);
+        prefix(&mut out, KIND_WANTS);
+        out.extend_from_slice(&self.stream.0);
+        out.push(self.hops);
+        out
+    }
+
+    /// The message in `bytes`; `None` where it is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        match bytes {
+            [CALL_VERSION, KIND_WANTS, body @ ..] => {
+                let mut cur = Reader { rest: body };
+                Some(cur.array32().and_then(|s| {
+                    let hops = cur.u8()?;
+                    Ok(Self {
+                        stream: StreamId(s),
+                        hops,
+                    })
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Decode exactly one control message from the whole buffer.
 #[allow(clippy::too_many_lines)] // one arm per kind, in wire order, in one place
 pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
@@ -1080,6 +1135,29 @@ mod tests {
         later.extend_from_slice(&[9, 9]);
         let read = Carries::decode(&later).unwrap().unwrap();
         assert!(read.pictures && read.whole_asks);
+    }
+
+    /// Would catch: the ask for a stream moving its stream or its count; a later
+    /// build's bytes after them refusing the message; a message cut short read as
+    /// an ask; and the ask taken for a message of the tree, which knows no kind
+    /// `0x0E` and counts it as unknown.
+    #[test]
+    fn an_ask_to_take_a_stream_is_35_bytes_and_more_is_for_later() {
+        let w = Wants {
+            stream: sid(5),
+            hops: 2,
+        };
+        let b = w.encode();
+        assert_eq!(b.len(), 35);
+        assert_eq!((b[0], b[1], b[34]), (CALL_VERSION, 0x0E, 2));
+        assert_eq!(&b[2..34], &sid(5).0);
+        assert_eq!(Wants::decode(&b), Some(Ok(w)));
+        let mut later = b.clone();
+        later.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(Wants::decode(&later), Some(Ok(w)));
+        assert!(matches!(Wants::decode(&b[..34]), Some(Err(_))));
+        assert_eq!(Wants::decode(&enc(&CallFrame::Unsubscribe(sid(5)))), None);
+        assert_eq!(decode(&b).unwrap_err(), WireError::KindUnknown);
     }
 
     /// Would catch: a hello whose layout moves; one read with an unknown flag, cut
@@ -1538,7 +1616,7 @@ mod tests {
     }
 
     #[test]
-    fn an_offer_with_more_than_three_ancestors_is_refused_both_ways() {
+    fn an_offer_with_more_than_four_ancestors_is_refused_both_ways() {
         let mk = |n: usize| Offer {
             stream: sid(7),
             depth: 2,
@@ -1550,19 +1628,20 @@ mod tests {
             ancestors: vec![[9u8; 16]; n],
         };
         let mut out = vec![0xEEu8];
-        let e = encode(&CallFrame::Offer(mk(4)), &mut out).unwrap_err();
+        let e = encode(&CallFrame::Offer(mk(5)), &mut out).unwrap_err();
         assert_eq!(e, WireError::OverLimit { field: "ancestry" });
         assert_eq!(e.token(), "call_message_over_limit");
         assert_eq!(out, vec![0xEE], "nothing is left appended");
-        let three = enc(&CallFrame::Offer(mk(3)));
-        assert!(decode(&three).is_ok());
-        // Hand-built: the count byte says 4 and four ancestors follow.
-        let mut four = enc(&CallFrame::Offer(mk(3)));
+        assert_eq!((MAX_ANCESTORS, MAX_ANCESTORS_47), (4, 3));
+        let four = enc(&CallFrame::Offer(mk(4)));
+        assert!(decode(&four).is_ok());
+        // Hand-built: the count byte says 5 and five ancestors follow.
+        let mut five = enc(&CallFrame::Offer(mk(4)));
         let count_at = 2 + 32 + 1 + 1 + 8 + 8 + 4 + 4;
-        four[count_at] = 4;
-        four.extend_from_slice(&[9u8; 16]);
+        five[count_at] = 5;
+        five.extend_from_slice(&[9u8; 16]);
         assert_eq!(
-            decode(&four).unwrap_err(),
+            decode(&five).unwrap_err(),
             WireError::OverLimit { field: "ancestry" }
         );
     }

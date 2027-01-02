@@ -71,6 +71,8 @@ pub(super) struct Room {
     pub budget_only: BTreeSet<usize>,
     /// Every frame sent, in order: `(at ms, from, to, frame)`.
     pub sent: Vec<(u64, usize, usize, CallFrameOwned)>,
+    /// Every ask to take a stream, in order: `(at ms, from, to, stream, hops)`.
+    pub wants: Vec<(u64, usize, usize, StreamId, u8)>,
     /// The non-frame, non-chunk actions each node returned.
     pub other: Vec<(usize, TreeOut)>,
     seq: BTreeMap<StreamId, u64>,
@@ -130,6 +132,7 @@ impl Room {
             late: BTreeMap::new(),
             budget_only: BTreeSet::new(),
             sent: Vec::new(),
+            wants: Vec::new(),
             other: Vec::new(),
             seq: BTreeMap::new(),
             kinds: BTreeMap::new(),
@@ -259,6 +262,23 @@ impl Room {
                             layer,
                             src,
                         });
+                    }
+                }
+                Work::Out(at, TreeOut::Want { to, stream, hops }, _) => {
+                    let to = to as usize;
+                    self.wants.push((self.now, at, to, stream, hops));
+                    if self.up(at, to) {
+                        let mut outs = Vec::new();
+                        self.nodes[to].handle(
+                            self.now,
+                            TreeIn::Wants {
+                                from: ix(at),
+                                stream,
+                                hops,
+                            },
+                            &mut outs,
+                        );
+                        q.extend(outs.into_iter().map(|o| Work::Out(to, o, 0)));
                     }
                 }
                 Work::Out(at, other, _) => self.other.push((at, other)),
@@ -1445,4 +1465,371 @@ fn a_relay_keeps_a_stream_while_somebody_takes_it_from_there() {
         "R has it again"
     );
     assert_eq!(r.got_at(2, sp, Layer::BASE), b[1], "L gets none of it");
+}
+
+/// A chain `0 - 1 - ... - n-1` with member 0 publishing a picture in two
+/// layers, every member between the ends a relay, and every end of a link told
+/// that the other's asks are whole. The members in `hidden` do not show it.
+fn asking_chain(n: usize, hidden: &[usize]) -> (Room, StreamId) {
+    asking_chain_of(n, n, hidden)
+}
+
+/// [`asking_chain`] in a call of `call` members: the first `n` are the chain,
+/// and the others attend and have no link to it.
+fn asking_chain_of(call: usize, n: usize, hidden: &[usize]) -> (Room, StreamId) {
+    let relays: Vec<usize> = (1..n - 1).collect();
+    let mut r = Room::unlinked(call, &relays);
+    for a in 0..n - 1 {
+        r.link(a, a + 1);
+        r.event(a, TreeIn::AsksWhole(ix(a + 1)));
+        r.event(a + 1, TreeIn::AsksWhole(ix(a)));
+    }
+    let sp = r.publish(0);
+    for &h in hidden {
+        r.event(
+            h,
+            TreeIn::Shown {
+                stream: sp,
+                on: false,
+            },
+        );
+    }
+    (r, sp)
+}
+
+/// The asks for `stream` so far, as `(from, to, hops)`, each pair once and in
+/// the order of its first ask.
+fn asked(r: &Room, stream: StreamId) -> Vec<(usize, usize, u8)> {
+    let mut seen = Vec::new();
+    for &(_, from, to, s, hops) in &r.wants {
+        if s == stream && !seen.contains(&(from, to, hops)) {
+            seen.push((from, to, hops));
+        }
+    }
+    seen
+}
+
+/// **A stream nobody near shows is asked for along the links.** P's picture is
+/// shown by V alone, two members away from P, and neither member between them
+/// shows it. V asks B, B asks A, A takes it from P, and it comes down to V.
+/// When V shows it no longer, everybody leaves it.
+///
+/// Would catch: a viewer that waits for an offer nobody makes, because only a
+/// member that takes a stream offers it (the four relay witnesses of the call
+/// core that failed without the ask); an ask sent to the publisher, or back to
+/// the member that asked; a relay that takes a stream for a neighbour and
+/// keeps it when the neighbour is gone.
+#[test]
+fn a_stream_nobody_near_shows_is_asked_for_along_the_links() {
+    // 0 = P, 1 = A, 2 = B, 3 = V.
+    let (mut r, sp) = asking_chain(4, &[1, 2]);
+    let start = r.now;
+    let mut first = None;
+    while r.now < start + 6_000 {
+        run_layers(&mut r, 250, sp);
+        if first.is_none() && got_all(&r, 3, sp) > 0 {
+            first = Some(r.now - start);
+        }
+    }
+    assert_eq!(
+        (r.primary(1, sp), r.primary(2, sp), r.primary(3, sp)),
+        (Some(0), Some(1), Some(2)),
+        "the stream comes down the chain"
+    );
+    assert_eq!(
+        asked(&r, sp),
+        vec![(3, 2, 0), (2, 1, 1)],
+        "V asked B, B asked A for V, and A, next to P, asked nobody"
+    );
+    let first = first.expect("V has the picture");
+    assert!(
+        first <= 2_500,
+        "the picture is at V {first} ms after it was published"
+    );
+    // Once it comes, nobody asks any more.
+    let asks = r.wants.len();
+    let before = got_all(&r, 3, sp);
+    let n = run_layers(&mut r, 10_000, sp);
+    assert_eq!(r.wants.len(), asks, "a stream that comes is not asked for");
+    assert_eq!(got_all(&r, 3, sp), before + 2 * n, "V misses nothing");
+
+    // V shows it no longer: V leaves B, B leaves A, A leaves P.
+    r.event(
+        3,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    run_layers(&mut r, 1_000, sp);
+    let gone = (1..4).map(|i| got_all(&r, i, sp)).collect::<Vec<_>>();
+    run_layers(&mut r, 10_000, sp);
+    assert_eq!(
+        (1..4).map(|i| got_all(&r, i, sp)).collect::<Vec<_>>(),
+        gone,
+        "nothing of it leaves P"
+    );
+    assert_eq!(
+        (r.primary(1, sp), r.primary(2, sp), r.primary(3, sp)),
+        (None, None, None)
+    );
+    assert_eq!(r.wants.len(), asks, "and nobody asks for it");
+}
+
+/// **An ask goes no farther than a stream may be deep.** V is four members
+/// from P, one more than a stream may be deep. Its ask is taken by the member
+/// next to it and asked on once, and the member after that asks nobody: a
+/// stream that came that way would reach V too deep to be taken.
+///
+/// Would catch: an ask passed on without a count, which in a ring of members
+/// goes round for ever; a chain built deeper than a member accepts.
+#[test]
+fn an_ask_goes_no_farther_than_a_stream_may_be_deep() {
+    // 0 = P, then 1, 2, 3, and 4 = V.
+    let (mut r, sp) = asking_chain(5, &[1, 2, 3]);
+    // Member 1, next to P, is sent the stream until P hears that it does not
+    // show it (the join gap of a small call).
+    run_layers(&mut r, 2_000, sp);
+    let gap = got_all(&r, 1, sp);
+    run_layers(&mut r, 18_000, sp);
+    assert_eq!(
+        asked(&r, sp),
+        vec![(4, 3, 0), (3, 2, 1)],
+        "two asks deep, and member 2 asks nobody"
+    );
+    assert_eq!(r.primary(4, sp), None);
+    assert_eq!(r.primary(1, sp), None, "nobody takes it for nothing");
+    assert_eq!(got_all(&r, 1, sp), gap, "and nothing of it leaves P");
+}
+
+/// **Asks in a ring end.** A, B and V are linked every pair, none of them to
+/// P, and V alone shows P's picture. Nobody can give it. Each of them asks no
+/// more often than once in [`super::room::WANT_EVERY_MS`], no ask has passed more than
+/// one member, and when V shows the picture no longer the asks end: an ask
+/// holds only while it is said again, and is said again only while somebody
+/// who shows the stream stands behind it.
+///
+/// Would catch: two relays that keep each other's ask alive after the viewer
+/// is gone; an ask said on every tick.
+#[test]
+fn asks_in_a_ring_end() {
+    // 0 = P (no link), 1 = A, 2 = B, 3 = V.
+    let mut r = Room::unlinked(4, &[1, 2, 3]);
+    for (a, b) in [(1, 2), (2, 3), (1, 3)] {
+        r.link(a, b);
+        r.event(a, TreeIn::AsksWhole(ix(b)));
+        r.event(b, TreeIn::AsksWhole(ix(a)));
+    }
+    let sp = r.publish(0);
+    for h in [1, 2] {
+        r.event(
+            h,
+            TreeIn::Shown {
+                stream: sp,
+                on: false,
+            },
+        );
+    }
+    run_layers(&mut r, 20_000, sp);
+    assert!(!r.wants.is_empty(), "the premise: V asks");
+    assert!(
+        r.wants.iter().all(|w| w.4 <= 1),
+        "no ask passed more than one member: {:?}",
+        asked(&r, sp)
+    );
+    for from in 1..4 {
+        let at: Vec<u64> = r
+            .wants
+            .iter()
+            .filter(|w| w.1 == from)
+            .map(|w| w.0)
+            .collect();
+        assert!(
+            at.windows(2)
+                .all(|p| p[1] - p[0] >= super::room::WANT_EVERY_MS),
+            "member {from} asked at {at:?}"
+        );
+    }
+
+    let stop = r.now;
+    r.event(
+        3,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    run_layers(&mut r, 30_000, sp);
+    let last = r.wants.iter().map(|w| w.0).max().unwrap_or(0);
+    assert!(
+        last <= stop + 2 * super::room::WANT_HOLDS_MS + super::room::WANT_EVERY_MS,
+        "the last ask came {} ms after V stopped showing it",
+        last.saturating_sub(stop)
+    );
+}
+
+/// **An end of an older build is not asked, and is not left without.** R
+/// relays and does not show P's picture, and everybody it has a link to says
+/// whole asks: R leaves the stream. Then L comes, of a build that neither says
+/// so nor can ask. R takes the stream again and offers it, as a node of L's
+/// build would, and L takes it from R. No ask is sent to L or by it.
+///
+/// Would catch: a listener of a build up to 47.11.2 that finds no stream
+/// behind a relay of this build (it knows no ask, and was offered every
+/// stream before); an ask sent to an end that counts it as a message of an
+/// unknown kind.
+#[test]
+fn an_end_of_an_older_build_is_not_asked_and_not_left_without() {
+    // 0 = P, 1 = R, 2 = L.
+    let mut r = Room::unlinked(3, &[1]);
+    r.link(0, 1);
+    r.event(0, TreeIn::AsksWhole(ix(1)));
+    r.event(1, TreeIn::AsksWhole(ix(0)));
+    let sp = r.publish(0);
+    r.event(
+        1,
+        TreeIn::Shown {
+            stream: sp,
+            on: false,
+        },
+    );
+    run_layers(&mut r, 5_000, sp);
+    assert_eq!(r.primary(1, sp), None, "the premise: R left the stream");
+
+    r.link(1, 2);
+    // L is given the time to say what it asks; it says nothing.
+    run_layers(&mut r, super::room::OLDER_AFTER_MS / 2, sp);
+    assert_eq!(r.primary(1, sp), None, "R waits for L's first word");
+    let n = run_layers(&mut r, 12_000, sp);
+    assert_eq!(r.primary(1, sp), Some(0), "R takes it again, for L");
+    assert_eq!(r.primary(2, sp), Some(1));
+    assert!(
+        got_all(&r, 2, sp) >= n,
+        "more than half of what P sealed since reached L: {} of {}",
+        got_all(&r, 2, sp),
+        2 * n
+    );
+    assert!(r.wants.is_empty(), "nobody asked: {:?}", r.wants);
+}
+
+/// **A stream is five deep in a call larger than one cell, and three in any
+/// other.** V is five members from P. In a call of 17 its ask goes up the
+/// chain, four asks deep, and the picture comes down to it, the last member
+/// naming four above itself in its offer. The same chain in a call of 16 is
+/// one cell, where every pair has a link and a node up to 47.11.2 may attend:
+/// the ask ends after two, and V is not reached.
+///
+/// Would catch: the depth of a small call used in a large one, where two
+/// members are up to three links apart and a viewer behind a relay would be
+/// out of reach; the depth of a large call used in a small one, whose offers
+/// a node up to 47.11.2 refuses; an offer of four ancestors sent to an end of
+/// such a build.
+#[test]
+fn a_stream_is_five_deep_in_a_call_larger_than_one_cell() {
+    // 0 = P, 1 to 4 between, 5 = V. Eleven more attend.
+    let (mut r, sp) = asking_chain_of(17, 6, &[1, 2, 3, 4]);
+    run_layers(&mut r, 8_000, sp);
+    assert_eq!(
+        (1..6).map(|i| r.primary(i, sp)).collect::<Vec<_>>(),
+        vec![Some(0), Some(1), Some(2), Some(3), Some(4)],
+        "the stream comes down the chain"
+    );
+    assert_eq!(
+        asked(&r, sp),
+        vec![(5, 4, 0), (4, 3, 1), (3, 2, 2), (2, 1, 3)]
+    );
+    assert!(got_all(&r, 5, sp) > 0, "V has the picture");
+    let most = |r: &Room, from: usize, to: usize| {
+        r.frames(from, to)
+            .into_iter()
+            .filter_map(|(_, f)| match f {
+                CallFrameOwned::Offer(o) if o.stream == sp => Some(o.ancestors.len()),
+                _ => None,
+            })
+            .max()
+    };
+    assert_eq!(
+        most(&r, 4, 5),
+        Some(4),
+        "the last relay names four above it"
+    );
+
+    // A member of an older build gets a link to the last relay: it is sent no
+    // offer that it would refuse.
+    r.link(4, 6);
+    run_layers(&mut r, 5_000, sp);
+    assert_eq!(
+        most(&r, 4, 6),
+        None,
+        "no offer of four ancestors goes to it"
+    );
+    assert_eq!(most(&r, 4, 5), Some(4));
+
+    // The same chain in a call of one cell.
+    let (mut r, sp) = asking_chain_of(16, 6, &[1, 2, 3, 4]);
+    run_layers(&mut r, 8_000, sp);
+    assert_eq!(asked(&r, sp), vec![(5, 4, 0), (4, 3, 1)]);
+    assert_eq!(r.primary(5, sp), None, "V is too far");
+}
+
+/// **A viewer spreads its asks over the members next to it.** V shows six
+/// streams whose publishers it has no link to. A, B and C each have a link to
+/// V and to every publisher, and the call's cut says so. V asks each of them
+/// for two of the streams. Without the cut's word it asks whichever neighbour
+/// its links name first for all six.
+///
+/// Would catch: a teacher whose forty pictures all come through the one
+/// student its links name first (the first run of a class of fifty: one
+/// student passed on 1,338 of the 1,924 kbit/s the teacher took in).
+#[test]
+fn a_viewer_spreads_its_asks_over_the_members_next_to_it() {
+    // 0 = V; 1, 2, 3 = A, B, C; 4 to 9 publish.
+    let first_asks = |told: bool| {
+        let mut r = Room::unlinked(10, &[1, 2, 3]);
+        for n in 1..4 {
+            r.link(0, n);
+            r.event(0, TreeIn::AsksWhole(ix(n)));
+            r.event(n, TreeIn::AsksWhole(ix(0)));
+            for p in 4..10 {
+                r.link(n, p);
+                r.event(n, TreeIn::AsksWhole(ix(p)));
+                r.event(p, TreeIn::AsksWhole(ix(n)));
+            }
+        }
+        let streams: Vec<StreamId> = (4..10).map(|p| r.publish(p)).collect();
+        for n in 1..4 {
+            for s in &streams {
+                r.event(
+                    n,
+                    TreeIn::Shown {
+                        stream: *s,
+                        on: false,
+                    },
+                );
+            }
+        }
+        if told {
+            let next: Vec<(u8, MemberIx)> = (1..4).map(|n| (1, ix(n))).collect();
+            r.event(
+                0,
+                TreeIn::Toward((4..10).map(|p| (ix(p), next.clone())).collect()),
+            );
+        }
+        for _ in 0..8 {
+            r.now += 250;
+            r.tick();
+        }
+        let mut to: BTreeMap<StreamId, usize> = BTreeMap::new();
+        for &(_, from, at, s, _) in &r.wants {
+            if from == 0 {
+                to.entry(s).or_insert(at);
+            }
+        }
+        assert_eq!(to.len(), 6, "V asked for every stream");
+        (1..4)
+            .map(|n| to.values().filter(|t| **t == n).count())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(first_asks(true), vec![2, 2, 2]);
+    assert_eq!(first_asks(false), vec![6, 0, 0], "the premise");
 }

@@ -778,6 +778,12 @@ def links_on(c: Cut, contacts: int) -> list[set[int]]:
     return g
 
 
+def links_digest(g: list[set[int]]) -> str:
+    """The links written down, one line a member (`i:j,k,...`), hashed: what the code's test pins."""
+    text = "\n".join(f"{i}:{','.join(str(j) for j in sorted(x))}" for i, x in enumerate(g))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def whole_room(n: int) -> list[set[int]]:
     return [set(range(n)) - {i} for i in range(n)]
 
@@ -814,16 +820,18 @@ def t14(cuts: dict) -> None:
                 f"{n:,}", f"{n - 1:,}", f"{k}", f"{len(c.cells):,}", f"{min(deg)}", f"{middle(deg)}", f"{max(deg)}",
                 "yes" if max(deg) <= MAX_LINKS else "no", f"{far}",
                 "every member" if n <= 256 else "32 members",
+                links_digest(g) if n <= 256 else "",
             ])
     table(
         "T14. Who links to whom when the call is cut into cells",
         ["people", "links each, every pair linked", "contacts", "cells", "links, least", "middle", "most",
-         f"within {MAX_LINKS}", "links between the farthest two", "measured from"],
+         f"within {MAX_LINKS}", "links between the farthest two", "measured from", "the links, hashed"],
         rows,
         "A member links to all of its own cell and, at every level above, to `contacts` members of each part "
         "beside its own: those whose place in their part is what its own place is in its part. The list of "
         "members gives every device the same answer. With 16 people there is one cell, and the links are the "
-        f"ones of today. The code takes {MAX_LINKS} links in a call (MAX_LINKS).",
+        f"ones of today. The code takes {MAX_LINKS} links in a call (MAX_LINKS). The last column is what "
+        "`src/call/cut.rs` pins in its test: the same members give the code the same links.",
     )
 
 

@@ -956,6 +956,85 @@ impl MediaLinks for Asked {
     }
 }
 
+/// A call of one cell asks for a link to every attendee, as every call up to
+/// 47.11.2 does. A larger one asks for links to its cell and its contacts: a
+/// link is wanted at both of its ends, nobody wants more than a node holds, and
+/// the whole is less than every pair. The host's list may name this node or not.
+///
+/// Would catch: a call of 50 in which everybody dials everybody (1,225 links,
+/// 49 a node); a cut that the two ends of a link do not agree on; a small call
+/// that lost a link it had.
+#[test]
+fn a_large_call_asks_for_links_to_its_cell_and_its_contacts() {
+    let name = |i: usize| PeerRef::new(format!("node-{i:03}").as_str());
+    let me = name(0);
+    for n in [1usize, 2, 16] {
+        let all: Vec<PeerRef> = (0..n).map(name).collect();
+        let want: HashSet<PeerRef> = all[1..].iter().cloned().collect();
+        assert_eq!(planned_links(&me, &all), want, "{n}");
+    }
+    for n in [17usize, 50, 101] {
+        let all: Vec<PeerRef> = (0..n).map(name).collect();
+        let plan: Vec<HashSet<PeerRef>> = all.iter().map(|p| planned_links(p, &all)).collect();
+        for (i, links) in plan.iter().enumerate() {
+            assert!(!links.contains(&all[i]), "{n}: {i} links to itself");
+            assert!(links.len() <= crate::call::recv::MAX_LINKS, "{n}: {i}");
+            for l in links {
+                let j = all.iter().position(|p| p == l).unwrap();
+                assert!(plan[j].contains(&all[i]), "{n}: {i} wants {j} alone");
+            }
+        }
+        let wanted: usize = plan.iter().map(HashSet::len).sum();
+        assert!(wanted < n * (n - 1), "{n}: every pair is linked");
+        assert_eq!(
+            planned_links(&me, &all[1..]),
+            plan[0],
+            "{n}: not named itself"
+        );
+    }
+}
+
+/// The host names 49 others: the node asks for the links of its cut and no
+/// others. The host names three: it asks for those three, and gives back the
+/// rest.
+///
+/// Would catch: the cut computed and not used where links are asked for.
+#[tokio::test(start_paused = true)]
+async fn a_call_of_fifty_asks_for_the_links_of_its_cut() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let asked: Arc<Asked> = Arc::default();
+    w.nodes[0].wire.set_media_links(asked.clone());
+    assert_eq!(
+        w.nodes[0].wire.join(w.spec(0)).await.unwrap(),
+        JoinOutcome::Started
+    );
+    let name = |i: usize| PeerRef::new(format!("node-{i:03}").as_str());
+    let me = PeerRef::new("alice");
+    let fifty: Vec<PeerRef> = (0..49).map(name).chain([me.clone()]).collect();
+    lock(&asked.0).clear();
+    w.nodes[0].wire.set_call_attendees(fifty.clone()).unwrap();
+    let plan = planned_links(&me, &fifty);
+    assert!(plan.len() < 30, "alice links to {} of 49", plan.len());
+    let wants = |a: &Asked, what: &str| -> HashSet<String> {
+        lock(&a.0)
+            .iter()
+            .filter(|(w, _)| *w == what)
+            .map(|(_, p)| p.clone())
+            .collect()
+    };
+    let names =
+        |s: &HashSet<PeerRef>| -> HashSet<String> { s.iter().map(|p| p.0.to_string()).collect() };
+    assert_eq!(wants(&asked, "want"), names(&plan));
+    // The call is small again.
+    lock(&asked.0).clear();
+    let few: Vec<PeerRef> = (0..3).map(name).collect();
+    w.nodes[0].wire.set_call_attendees(few.clone()).unwrap();
+    assert_eq!(wants(&asked, "want"), names(&few.iter().cloned().collect()));
+    let kept: HashSet<PeerRef> = few.iter().cloned().collect();
+    let gone: HashSet<PeerRef> = plan.difference(&kept).cloned().collect();
+    assert_eq!(wants(&asked, "release"), names(&gone));
+}
+
 /// Two members each in a call of its own, each naming the other as an attendee:
 /// no leg comes up, each host is told once, and no link is asked for again.
 #[tokio::test(start_paused = true)]

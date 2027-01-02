@@ -187,6 +187,9 @@ members of a part spread their contacts evenly over the part beside it, and no m
 for a whole cell. The member list gives every device the same answer, with nothing said between
 them. With 16 people or fewer there is one cell and the links are the ones of today.
 
+The rule is code in `src/call/cut.rs`, and its test pins the links of this model's member lists by
+the hashes in T14's last column.
+
 A stream crosses by those links. A viewer that has a link to somebody who has the stream takes it
 there. A viewer that has none asks the link that is nearest the publisher, and that member takes
 the stream so that it can pass it on.
@@ -239,6 +242,44 @@ the stream so that it can pass it on.
   calls are of 48 nodes only.
 - Sound. A sound chunk is 60 bytes of sound under 156 of chunk and 26 of link seal; 49 open
   microphones are their own table, which is not here.
+
+### 8.6 Past 100 viewers: one stream to 100,000, and a stream that is kept
+
+The owner's target for the stream lies past the gate of the release: 100,000 viewers and more while
+it is live, and no limit for a stream that is kept, since whoever holds a kept stream can pass it
+on.
+
+The model agrees (T11). A stream that every relay passes to 4 listeners reaches 100,000 people in 9
+hops with a quarter of the members relaying; passed to 15 listeners it takes 5 hops and one member
+in fifteen. Nothing in the tree's own rules depends on the size of the call: a viewer asks a
+neighbour, the neighbour takes the stream and offers it, and so on toward the publisher.
+
+What stops a live stream in the code, in the order it bites:
+
+1. A call holds 256 members: the roster, the list of attendees and every table sized from them. Past
+   that no member can know all the others. The cells of section 3 are the answer: a viewer knows its
+   cell and its contacts.
+2. A stream is 5 deep. At that depth 100,000 viewers need 15 listeners a relay; with fewer the
+   stream needs more hops (T11), so the depth has to follow the size of the call.
+3. Loss adds up over the hops and nothing repairs it: 0.9 % at 0.1 % a hop over nine hops, 8.6 % at
+   1 % a hop.
+4. Whoever opens the stream holds its key, and today that means being in the call's group. One
+   group of 100,000 is not practical: the message that lets a member in carries the whole tree
+   (8.5).
+5. Every hop adds its delay, and the tree is tuned for a conversation. A stream that goes one way
+   may be seconds late; the tree does not know the difference yet.
+
+A kept stream takes points 2, 3 and 5 away. It is the stream's units as they went out, under the
+publisher's signatures, with a signed log over them (`call::kept`), so a copy from anybody can be
+checked and no holder has to be trusted. It does not come down a tree as it is made: it is passed on
+like a file, from whoever has it to whoever asks, a few seconds behind or a year later, and each
+holder is a source for the next.
+
+What the code has of that today: a member keeps its own streams and nobody else's; the store gives a
+kept stream's keys to its publisher alone at first; and a release node refuses to keep, for want of
+a store (`call_keeping_no_store`). What it needs: a store for the keeper on a release node, the kept
+units offered to the room as a file's pieces are, and the stream's keys given to those who may read
+it. Points 1 and 4 stand for a kept stream as for a live one.
 
 ## 9. Tables
 
@@ -470,26 +511,26 @@ A small layer needs the sender to make one; a batched picture needs a fast membe
 
 ### T14. Who links to whom when the call is cut into cells
 
-| people | links each, every pair linked | contacts | cells | links, least | middle | most | within 64 | links between the farthest two | measured from |
-|--------|-------------------------------|----------|-------|--------------|--------|------|-----------|--------------------------------|---------------|
-| 16     | 15                            | 1        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  |
-| 16     | 15                            | 2        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  |
-| 16     | 15                            | 3        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  |
-| 50     | 49                            | 1        | 4     | 15           | 18     | 21   | yes       | 2                              | every member  |
-| 50     | 49                            | 2        | 4     | 16           | 18     | 21   | yes       | 2                              | every member  |
-| 50     | 49                            | 3        | 4     | 22           | 24     | 27   | yes       | 2                              | every member  |
-| 101    | 100                           | 1        | 16    | 13           | 18     | 28   | yes       | 3                              | every member  |
-| 101    | 100                           | 2        | 16    | 17           | 20     | 34   | yes       | 3                              | every member  |
-| 101    | 100                           | 3        | 16    | 26           | 30     | 39   | yes       | 3                              | every member  |
-| 256    | 255                           | 1        | 40    | 14           | 21     | 27   | yes       | 3                              | every member  |
-| 256    | 255                           | 2        | 40    | 22           | 26     | 31   | yes       | 3                              | every member  |
-| 256    | 255                           | 3        | 40    | 35           | 40     | 45   | yes       | 3                              | every member  |
-| 1,000  | 999                           | 1        | 148   | 19           | 28     | 35   | yes       | 4                              | 32 members    |
-| 1,000  | 999                           | 2        | 148   | 27           | 32     | 39   | yes       | 4                              | 32 members    |
-| 1,000  | 999                           | 3        | 148   | 47           | 51     | 59   | yes       | 4                              | 32 members    |
-| 10,000 | 9,999                         | 2        | 1,079 | 37           | 42     | 63   | yes       | 5                              | 32 members    |
+| people | links each, every pair linked | contacts | cells | links, least | middle | most | within 64 | links between the farthest two | measured from | the links, hashed |
+|--------|-------------------------------|----------|-------|--------------|--------|------|-----------|--------------------------------|---------------|-------------------|
+| 16     | 15                            | 1        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  | a8883ccd48783472  |
+| 16     | 15                            | 2        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  | a8883ccd48783472  |
+| 16     | 15                            | 3        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  | a8883ccd48783472  |
+| 50     | 49                            | 1        | 4     | 15           | 18     | 21   | yes       | 2                              | every member  | 099f87d82aa7948c  |
+| 50     | 49                            | 2        | 4     | 16           | 18     | 21   | yes       | 2                              | every member  | ae0997870cd1f573  |
+| 50     | 49                            | 3        | 4     | 22           | 24     | 27   | yes       | 2                              | every member  | 779c4b872563df29  |
+| 101    | 100                           | 1        | 16    | 13           | 18     | 28   | yes       | 3                              | every member  | ee1ee426b7cb4648  |
+| 101    | 100                           | 2        | 16    | 17           | 20     | 34   | yes       | 3                              | every member  | 899b0278e8e0cbda  |
+| 101    | 100                           | 3        | 16    | 26           | 30     | 39   | yes       | 3                              | every member  | 771e4899e0ee6d79  |
+| 256    | 255                           | 1        | 40    | 14           | 21     | 27   | yes       | 3                              | every member  | 8e944d792848febd  |
+| 256    | 255                           | 2        | 40    | 22           | 26     | 31   | yes       | 3                              | every member  | 93e96ffec27da4d2  |
+| 256    | 255                           | 3        | 40    | 35           | 40     | 45   | yes       | 3                              | every member  | db78c46695764289  |
+| 1,000  | 999                           | 1        | 148   | 19           | 28     | 35   | yes       | 4                              | 32 members    |                   |
+| 1,000  | 999                           | 2        | 148   | 27           | 32     | 39   | yes       | 4                              | 32 members    |                   |
+| 1,000  | 999                           | 3        | 148   | 47           | 51     | 59   | yes       | 4                              | 32 members    |                   |
+| 10,000 | 9,999                         | 2        | 1,079 | 37           | 42     | 63   | yes       | 5                              | 32 members    |                   |
 
-A member links to all of its own cell and, at every level above, to `contacts` members of each part beside its own: those whose place in their part is what its own place is in its part. The list of members gives every device the same answer. With 16 people there is one cell, and the links are the ones of today. The code takes 64 links in a call (MAX_LINKS).
+A member links to all of its own cell and, at every level above, to `contacts` members of each part beside its own: those whose place in their part is what its own place is in its part. The list of members gives every device the same answer. With 16 people there is one cell, and the links are the ones of today. The code takes 64 links in a call (MAX_LINKS). The last column is what `src/call/cut.rs` pins in its test: the same members give the code the same links.
 
 ### T15. One slow phone's stream to 100 viewers, the phone sending one copy
 

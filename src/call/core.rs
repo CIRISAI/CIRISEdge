@@ -61,14 +61,16 @@ use super::types::{
     CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, Role, RoomRef, StreamId,
 };
 use super::wire::{
-    decode, encode, CallFrame, Carries, LooksAt, PictureMissing, PictureRoom, BASE_FRAME_BUDGET,
-    CHUNK_OVERHEAD, LARGE_FRAME_BUDGET, TAG_LEN,
+    decode, encode, CallFrame, Carries, LooksAt, PictureMissing, PictureRoom, Wants,
+    BASE_FRAME_BUDGET, CHUNK_OVERHEAD, LARGE_FRAME_BUDGET, TAG_LEN,
 };
 use crate::mesh::budget::LineReading;
 use crate::store_port::PeerRef;
 
-/// Members one call attends at once.
-pub const MAX_ATTENDEES: usize = 16;
+/// Members one call attends at once: as many as the room's roster names. Up to
+/// [`super::cut::CELL`] of them every pair is linked; above that
+/// [`super::cut`] says who links to whom.
+pub const MAX_ATTENDEES: usize = MAX_ROSTER;
 /// How long a chunk of video may take on a line with a limit, in milliseconds.
 pub const CHUNK_MS: f64 = 10.0;
 /// What is passed on for others is counted over at least this long (ms), and an own
@@ -1394,7 +1396,56 @@ impl CallCore {
         self.tree.handle(now_ms, TreeIn::Members(&view), &mut t);
         let att = self.attendee_ixs();
         self.tree.handle(now_ms, TreeIn::Attendees(&att), &mut t);
+        self.tree
+            .handle(now_ms, TreeIn::Toward(self.toward()), &mut t);
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
+    }
+
+    /// For each member of the call, the members this node links to by the
+    /// call's cut that lie nearer to it than this node does, each with how many
+    /// links from it ([`super::cut::Plan`]). Every node cuts the same list, so
+    /// a stream is asked for along links that both ends hold. Empty in a call
+    /// of one cell, where every pair has a link.
+    fn toward(&self) -> BTreeMap<MemberIx, Vec<(u8, MemberIx)>> {
+        let mut out: BTreeMap<MemberIx, Vec<(u8, MemberIx)>> = BTreeMap::new();
+        let Some(me) = self
+            .members
+            .get(self.me_ix as usize)
+            .map(|m| m.peer.clone())
+        else {
+            return out;
+        };
+        let mut all = self.attendees.clone();
+        all.push(me.clone());
+        let plan = super::cut::Plan::of(&all);
+        if plan.members.len() <= super::cut::CELL {
+            return out;
+        }
+        let Some(at) = plan.members.iter().position(|p| *p == me) else {
+            return out;
+        };
+        let ix = |i: usize| plan.members.get(i).and_then(|p| self.index.get(p)).copied();
+        let mine = plan.hops_from(at);
+        for link in plan.links.get(at).into_iter().flatten() {
+            let Some(link_ix) = ix(*link) else {
+                continue;
+            };
+            for (member, (theirs, ours)) in plan.hops_from(*link).iter().zip(&mine).enumerate() {
+                let (Some(theirs), Some(ours)) = (theirs, ours) else {
+                    continue;
+                };
+                if theirs < ours {
+                    if let Some(member_ix) = ix(member) {
+                        let hops = u8::try_from(*theirs).unwrap_or(u8::MAX);
+                        out.entry(member_ix).or_default().push((hops, link_ix));
+                    }
+                }
+            }
+        }
+        for v in out.values_mut() {
+            v.sort_unstable();
+        }
+        out
     }
 
     fn attendee_ixs(&self) -> Vec<MemberIx> {
@@ -1934,6 +1985,14 @@ impl CallCore {
                         }
                     }
                 }
+                TreeOut::Want { to, stream, hops } => {
+                    if self.links.contains_key(&to) {
+                        out.push(CoreOut::Control {
+                            to,
+                            bytes: Wants { stream, hops }.encode(),
+                        });
+                    }
+                }
                 TreeOut::Forward {
                     stream,
                     epoch,
@@ -2186,8 +2245,18 @@ impl CallCore {
             } => self.recv.rekey_link(link, key, previous),
             CoreIn::Member { publisher, answer } => {
                 let results = self.bindings.on_member(&publisher, &answer);
+                let came_on = self.bindings.take_finished_from();
                 for r in results {
                     self.after_binding(now_ms, None, r.map(Some), out);
+                }
+                // The member each had come from is a way toward its publisher.
+                for (stream, link) in came_on {
+                    let Ok(from) = MemberIx::try_from(link) else {
+                        continue;
+                    };
+                    if from != self.me_ix && self.links.contains_key(&from) {
+                        self.feed_tree(now_ms, TreeIn::Via { stream, from }, out);
+                    }
                 }
             }
             CoreIn::Roster(r) => self.on_roster(now_ms, &r, out),
@@ -2200,6 +2269,8 @@ impl CallCore {
                 let att = self.attendee_ixs();
                 let mut t = Vec::new();
                 self.tree.handle(now_ms, TreeIn::Attendees(&att), &mut t);
+                self.tree
+                    .handle(now_ms, TreeIn::Toward(self.toward()), &mut t);
                 self.exec_tree(now_ms, t, &mut Carry::default(), out);
             }
             CoreIn::Rtt { m, ms } => {
@@ -2762,6 +2833,23 @@ impl CallCore {
             }
             return;
         }
+        if let Some(w) = Wants::decode(bytes) {
+            match w {
+                Ok(w) => {
+                    self.feed_tree(
+                        now_ms,
+                        TreeIn::Wants {
+                            from,
+                            stream: w.stream,
+                            hops: w.hops,
+                        },
+                        out,
+                    );
+                }
+                Err(e) => self.bump(e.token(), out),
+            }
+            return;
+        }
         let frame = match decode(bytes) {
             Ok(f) => f,
             Err(e) => {
@@ -2877,6 +2965,17 @@ impl CallCore {
             &mut t,
         );
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
+        // The member it came from is a way toward its publisher.
+        if let Some((from, _)) = arrived {
+            self.feed_tree(
+                now_ms,
+                TreeIn::Via {
+                    stream: bound.stream,
+                    from,
+                },
+                out,
+            );
+        }
         if !known {
             self.subscribed.insert(bound.stream);
             if let Some(publisher) = publisher_peer {
