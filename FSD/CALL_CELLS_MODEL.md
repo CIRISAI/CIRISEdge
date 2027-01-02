@@ -233,6 +233,7 @@ the two calls at the call core: 50 and 101 real cores in one process, linked as 
 | 7 | A stream is offered where it can be used | Done for a call of more than 16: to those who take it, those who asked, and four a second in turn to the rest. |
 | 8 | The hosts: relaying on, and a viewer asks for what it shows at the size it shows it | The hosts'. Where the devices do not relay, line 9 carries the class. |
 | 9 | A viewer that nobody gives a stream is not left without it | Done for a call of more than 16: a stream that the node's viewer shows and nobody has offered for 5 s makes the call ask its node for a link to the publisher, and again every 5 s. Not where the stream is offered by a relay that is full. No new message. |
+| 10 | A node commits of its uplink what its line carries | Done for a call of more than 16, below. |
 
 What the run measured, against the tables:
 
@@ -257,20 +258,51 @@ one process):
   way, 30 links come up because a call asked for them (line 9), and the count is the same. At the
   call core the last student's first picture reached the teacher 6.0 s after the streams were
   published, against 2.5 s where the devices relay: the five seconds are the wait of line 9.
-- **The phone's stream does not hold yet.** All 100 viewers have a first picture within 1.6 s and
-  are handed pictures for six seconds. The phone's uplink is 220 kbit/s in that run, its pacer reads
-  the line as a node's does, and its encoder does as it is told. The phone's call is never told its
-  line is full: it sends to two members, then to as many as nine; the queue on the line grows, the
-  pictures come late and then not at all; the encoder is told to make them smaller after 14 s. A
-  node's call reads three signs of a full uplink: what stands in the link layer's own queue, control
-  messages that wait for their proof, and what the pacer makes of the far ends' reports. The
-  in-memory network of that run has no queue in the link layer and carries control messages beside
-  the line, so two of the three cannot show there; the third did, too late. Whether a real phone
-  holds to one copy is therefore known from the call core only.
+- **The phone's stream holds.** The phone's line is 300 kbit/s, its pacer reads the line as a
+  node's does, and its encoder does as it is told; its camera's best is the least picture a call
+  names, 100 kbit/s, of which one copy is 213 kbit/s on the line. Every one of the 100 viewers is
+  handed a picture in every second from the first; the last viewer's first picture was sent 1.75 s
+  after the start. The phone lets two members in 0.7 s after the start. Its budget comes into force
+  at 2.2 s and at that tick it gives one of them up; from the fourth second to the 30th it sends to
+  one. The picture is never told smaller and the pacer throws nothing away. 1,045 links.
 
-What is left for the two calls: the phone's stream with whole nodes; both over the mesh and
-between devices (being let in takes a real group, 8.5); and a standby parent, which sends a viewer
-of the small picture a second copy of all it takes.
+What the first run of the phone's stream found, and what was built for it (line 10 of the table):
+
+- On a line that carried one copy the phone sent to two members, then to as many as nine, and after
+  the first seconds no viewer was handed a whole picture. The node's pacer held the line: it threw
+  away 10,212 chunks of pictures in 30 seconds as too old, and a call is not told what its pacer
+  throws away. The tree counted every chunk it handed over as sent, so its own meter saw an uplink
+  that carried nine copies, and the budget's rate, which knew better, was read by the encoder's
+  target and not by the tree.
+- In a call of more than one cell the tree now reads it. Nothing is admitted past what the budget
+  leaves media while a budget is in force. Where more is promised than that, the members that are
+  one too many are given up at that tick (`alm_line_bound` when the line begins to bind, `alm_shed`
+  for each). What the line taught stands until it is stale, a minute, where a ceiling the tree's own
+  meter taught may be opened again after ten seconds. And nothing widens while the far ends say that a
+  queue is on the line or is going onto it (`alm_no_room`).
+- A stream's price is counted from its first chunk, in a call of any size. It was counted from the
+  second the stream was published in, which priced a stream that began late in its window too low.
+
+What that does not do:
+
+- The line is known once the budget is in force, and that takes the far ends' reports: some two
+  seconds. Until then a publisher sends to two, as its start has it. A host that knows what its
+  carrier claims could say so and the bound would hold from the start; no host does yet.
+- A second copy is tried about once a minute, when what the line taught is stale.
+- A standby is sent the base layer, and of a picture of one layer that is all of it. It is also let
+  in on room that nothing has measured. With a camera that makes 78 kbit/s where the call names 100,
+  two copies fit the phone's line: it sent to two, let two more in as standbys after two clean
+  seconds, the line filled, and it gave three up within the second (the same run with
+  `PICTURE=700`). Every viewer was handed a picture in every second of that run too.
+- On a line of 220 kbit/s the call tells the host after 12 s to send voice alone, as 47 does where
+  less than 100 kbit/s is left for sound and picture. Of what such a line carries, each datagram's
+  framing, seals, signatures and chunk headers leave the picture less than half. That rule is
+  unchanged.
+- What the pacer throws away is still not told to the call.
+
+What is left for the two calls: both over the mesh and between devices (being let in takes a real
+group, 8.5); and a standby parent, which sends a viewer of the small picture a second copy of all
+it takes, and a publisher's line a copy it may not carry.
 
 ### 8.5 What these tables do not cover
 

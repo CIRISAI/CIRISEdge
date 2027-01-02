@@ -39,14 +39,26 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
     for five seconds asks its node for a link to the stream's publisher: 30 links came up so, and the teacher ended
     with a link to every student.
   - **The phone's stream holds where the call cores of 101 members run in one process** (`call::core::tests::big`):
-    all 100 viewers are handed it and the phone sends to one member. **With whole call nodes it does not hold yet.**
-    The stream reaches all 100 viewers within 1.6 s and all of them are handed pictures for six seconds. But on an
-    uplink of 220 kbit/s, which carries one copy, the phone's call is never told that its line is full: it sends to
-    two members, then to as many as nine, the pictures come late and then not at all, and the encoder is told to make
-    them smaller only after 14 s. Two of the three signs a node's call reads of a full uplink are not in the in-memory
-    network that run uses (what stands in the link layer's own queue, and control messages that share the line), so
-    the run says less about a real phone than it looks; the third, the pacer's own reading of the line, is in it and
-    came too late. That is open work, not a result to lean on either way.
+    all 100 viewers are handed it and the phone sends to one member. **With whole call nodes it holds too**
+    (`mesh::wire::call::tests`). The phone has a line of 300 kbit/s there, which carries one copy of the least
+    picture a call names and not two. Its pacer reads the line as a node's does and its encoder does as it is told.
+    Every one of the 100 viewers is handed a picture in every second from the first, the last of them its first
+    picture 1.75 s after the start. The phone sends to two members in its second and third second and to one from
+    the fourth to the 30th; its picture is never told smaller, and its pacer throws nothing away.
+
+    The first run of it found a defect, which is mended. The node's pacer held the phone to its line and threw away
+    what the line could not carry, 10,212 chunks of pictures in 30 seconds, and the call was not told. Its tree counted
+    all of it as sent and let more members in, up to nine, and after the first seconds no viewer was handed a whole
+    picture. In a call of more than 16 a node now commits of its uplink no more than its budget says the line
+    carries, gives members up at the tick it has promised more, keeps what the line taught for a minute, and widens
+    nothing while the far ends say a queue is on the line. A call of 16 or fewer is as it was.
+
+    What it does not do. The line is known once the budget is in force, some two seconds into a call, and until then
+    a publisher sends to two. A second copy is tried about once a minute. A standby is sent a picture of one layer
+    whole, and it is let in on room that nothing has measured: where two copies of a smaller picture fit the line,
+    the phone was at four for most of a second (the same run with `PICTURE=700`). And on a line of 220 kbit/s the
+    call tells the host after 12 s to send voice alone, as 47 does where less than 100 kbit/s is left for sound and
+    picture; that rule is unchanged.
   - **Neither has run over the mesh or between devices**, and the two boxes below stay open until they have.
 
   A call of 16 or fewer is on the wire as it was. What stopped the two calls, each by its place in the code, what the
