@@ -1,6 +1,6 @@
 # FSD — Calls beyond one room: rooms nested in rooms, a quantitative model
 
-**Revision of 2027-01-01, for edge `next/48`.**
+**Revision of 2027-01-02, for edge `next/48`.**
 
 **Status:** a model, not a measurement, and not a design that is ruled. Every table below is the
 output of `tools/models/call_cells.py` (`python3 -I tools/models/call_cells.py`; standard library,
@@ -150,7 +150,97 @@ For 100,000 people, cut in fours with cells of at most 16:
 | Client | Composing and encoding a batched picture; sending a small and a large picture. |
 | Edge | First everything a cell needs inside, which is CIRISEdge#1322: a relay asks for the most it and its listeners need, a listener's ask is obeyed, a stream can be declined, and the eighth person is let in. Then the presence frame (codec `0x05`), which the code refuses today. Then the cut, the duty by rank, streams asked across cells, and more than 3 hops. |
 
-## 8. Tables
+## 8. The two targets of the release: a class of 50, and one phone's stream to 100
+
+Two calls are the gate for the next release:
+
+1. **A class of 50 whose teacher shows all the students at once.**
+2. **One slow phone's stream taken by 100 viewers.** The phone sends one copy, to an ordinary
+   member's device; everybody else takes the stream from that device and from those behind it.
+
+Both are larger than one cell, and neither needs a batched picture. They need the part of the
+structure that comes before batching: who links to whom, and how a stream crosses from a cell to
+the next. Tables T14 to T17 are about that.
+
+### 8.1 What stops them today
+
+Read in the code of `next/48`, each line by the place that does it.
+
+| What | Where | What happens |
+|---|---|---|
+| A call has 16 attendees | `MAX_ATTENDEES`, `src/call/core.rs` | With 17 a node's own start fails (`call_attendees_full`), and a node in the call drops the list that names the 17th and keeps the old one. The host is told nothing but a counter. |
+| The tables are sized for 16 | `MAX_STREAMS` = 16 x 4 (`src/call/auth.rs`), `MAX_ROUTES` 64, `MAX_STREAM_WINDOWS` 128 (`src/call/recv.rs`), 16 bindings waiting for the store | The 65th stream is not bound and its chunks are dropped. |
+| Every pair is linked | `sync_media`, `src/mesh/wire/call.rs` | A member asks for a link to each attendee: 49 links each at 50. A call takes 64 links (`MAX_LINKS`), so at 101 the phone is asked by 100 and 36 are refused. |
+| A publisher sends to all its links while they choose | `own_exclude_on`, `PROVISIONAL_MS` 10 s, `src/call/tree/room.rs` | A member with a link and no parent yet is sent the whole stream. A slow phone starts by sending as many whole copies as it has links (T15). |
+| Nobody is more than 3 deep | `max_depth` 3, `MAX_ANCESTORS` 3 | With one copy from the phone and a few from each viewer, 21 to 61 of 100 are reached (T15). |
+| A new key's binding stops at the first hop | `after_binding`, `src/call/core.rs`: passed on only for a stream not known yet | A member with no link to the publisher cannot open the chunks after the next change of the group's key. |
+| Every member takes every stream | `subscribed.insert` at each binding, `src/call/core.rs` | Up to 47.11.2 an unsubscribe stopped nothing at the parent and a listener's ask for a small layer was not obeyed. Both are mended on branch `alm/asks` (CIRISEdge#1322). |
+| Each stream is offered to every link every second | `OFFER_EVERY_MS`, `src/call/tree/room.rs` | A member that takes and passes on all 50 streams sends 2,450 offers a second (T17). |
+| Relaying is the host's to turn on | `JoinSpec.relay` | Nothing in Edge sets it. |
+
+### 8.2 The links, as a function of the cut
+
+A cell is a call as built: inside it every pair is linked. Above one cell, a member also links, at
+every level of the cut and for each part beside its own there, to a few members of that part, its
+**contacts**: the members whose place in their part is what its own place is in its part. So the
+members of a part spread their contacts evenly over the part beside it, and no member is the door
+for a whole cell. The member list gives every device the same answer, with nothing said between
+them. With 16 people or fewer there is one cell and the links are the ones of today.
+
+A stream crosses by those links. A viewer that has a link to somebody who has the stream takes it
+there. A viewer that has none asks the link that is nearest the publisher, and that member takes
+the stream so that it can pass it on.
+
+### 8.3 What the tables say
+
+- **Links (T14).** With 2 contacts a member keeps about 18 links in a class of 50 and 20 in a call
+  of 101, where every pair linked needs 49 and 100. Any two members are 2 links apart at 50 and 3 at
+  101 and at 256. Up to 10,000 people no member has more links than the 64 the code takes.
+- **The phone (T15).** As built the phone sends 64 whole copies while its viewers choose, 46
+  Mbit/s; on the cut it would be 20, which a slow phone cannot send either: it has to be the one or
+  two that its line carries. With the stream no deeper than 3, as today, 21 to 61 of the 100 viewers
+  get it on the cut. With that limit lifted everybody gets it, the deepest 4 or 5 deep. One contact would do;
+  the second is there for when a contact leaves.
+- **The class (T16).** The teacher's own links bring 18 of the 49 pictures. Each of the other 31
+  comes through one student, never two. The student that passes on the most passes on 3 small
+  pictures, 311 kbit/s.
+- **What a member pays (T17).** As built every member of the class takes in 35.5 Mbit/s and sends
+  3.6 Mbit/s of offers. With a viewer taking what it shows, a student takes in 1.0 Mbit/s and the
+  teacher 5.1. The offers fall with the links and with what a member takes, to 238 kbit/s for a
+  student on the cut. That is still a third of what a slow phone sends, and the teacher's are 1.3
+  Mbit/s: an offer has to go where it can be used and no further.
+- **Joining.** A new link is sent every binding its other end holds, so a joiner is sent each
+  binding once per link: 8.7 MB with every pair linked, 3.2 MB on the cut, for 177 KB of bindings.
+
+### 8.4 What the code needs, in this order
+
+1. The attendees, the streams and what goes with them are bounded by the roster, 256, and no
+   longer by 16. The host is told when a list is refused.
+2. Above one cell a member asks for links to its cell and its contacts, and not to everybody.
+3. A stream is asked for along the links: a viewer with nobody near who has it asks the link
+   nearest the publisher, and a relay that is asked for a stream it does not take starts to take it.
+4. A stream may be 5 deep, and an offer names that many ancestors.
+5. A publisher sends to those who have not chosen yet only as many copies as it would admit.
+6. A binding under a new key is passed on like a new one. A new link is sent a binding it has not
+   got, and not every binding its other end holds.
+7. A stream is offered where it can be used.
+8. The hosts: relaying on unless a device says otherwise, and a viewer asks for what it shows, at
+   the size it shows it.
+
+### 8.5 What these tables do not cover
+
+- How long it takes to be let in. One change of the group's key lets in everybody who has asked by
+  then, and the message that lets a member in carries the whole tree, 382 KB at 50 and 773 KB at
+  101. How long the devices take to make and read them is known only from real nodes, and a member
+  that is not in after 60 s gives up (`LET_IN_WITHIN`).
+- The time to the first picture through a relay, and what a contact's leaving costs until the
+  second one has taken over.
+- A call of 47 and 48 nodes together. A 47 node cannot attend a call of more than 16, so the larger
+  calls are of 48 nodes only.
+- Sound. A sound chunk is 60 bytes of sound under 156 of chunk and 26 of link seal; 49 open
+  microphones are their own table, which is not here.
+
+## 9. Tables
 
 
 ### T0. One picture of 500 kbit/s on the wire
@@ -377,3 +467,60 @@ Every picture a viewer takes, some member sends. Only fast members relay, and a 
 | one batched picture at a full picture's rate  | 1       | 500 kbit/s | 724 kbit/s  | 15       | 4 KB             | the batcher                  | no            | yes       |
 
 A small layer needs the sender to make one; a batched picture needs a fast member who takes the six in full. The lines are the Constitution's model's (T1), and the sound is not counted.
+
+### T14. Who links to whom when the call is cut into cells
+
+| people | links each, every pair linked | contacts | cells | links, least | middle | most | within 64 | links between the farthest two | measured from |
+|--------|-------------------------------|----------|-------|--------------|--------|------|-----------|--------------------------------|---------------|
+| 16     | 15                            | 1        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  |
+| 16     | 15                            | 2        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  |
+| 16     | 15                            | 3        | 1     | 15           | 15     | 15   | yes       | 1                              | every member  |
+| 50     | 49                            | 1        | 4     | 15           | 18     | 21   | yes       | 2                              | every member  |
+| 50     | 49                            | 2        | 4     | 16           | 18     | 21   | yes       | 2                              | every member  |
+| 50     | 49                            | 3        | 4     | 22           | 24     | 27   | yes       | 2                              | every member  |
+| 101    | 100                           | 1        | 16    | 13           | 18     | 28   | yes       | 3                              | every member  |
+| 101    | 100                           | 2        | 16    | 17           | 20     | 34   | yes       | 3                              | every member  |
+| 101    | 100                           | 3        | 16    | 26           | 30     | 39   | yes       | 3                              | every member  |
+| 256    | 255                           | 1        | 40    | 14           | 21     | 27   | yes       | 3                              | every member  |
+| 256    | 255                           | 2        | 40    | 22           | 26     | 31   | yes       | 3                              | every member  |
+| 256    | 255                           | 3        | 40    | 35           | 40     | 45   | yes       | 3                              | every member  |
+| 1,000  | 999                           | 1        | 148   | 19           | 28     | 35   | yes       | 4                              | 32 members    |
+| 1,000  | 999                           | 2        | 148   | 27           | 32     | 39   | yes       | 4                              | 32 members    |
+| 1,000  | 999                           | 3        | 148   | 47           | 51     | 59   | yes       | 4                              | 32 members    |
+| 10,000 | 9,999                         | 2        | 1,079 | 37           | 42     | 63   | yes       | 5                              | 32 members    |
+
+A member links to all of its own cell and, at every level above, to `contacts` members of each part beside its own: those whose place in their part is what its own place is in its part. The list of members gives every device the same answer. With 16 people there is one cell, and the links are the ones of today. The code takes 64 links in a call (MAX_LINKS).
+
+### T15. One slow phone's stream to 100 viewers, the phone sending one copy
+
+| how the call is linked      | the phone's links | copies while viewers choose, as built | that is     | fan 4: reached 3 deep | fan 4: deepest viewer | fan 6: reached 3 deep | fan 6: deepest viewer | fan 10: reached 3 deep | fan 10: deepest viewer |
+|-----------------------------|-------------------|---------------------------------------|-------------|-----------------------|-----------------------|-----------------------|-----------------------|------------------------|------------------------|
+| one room, every pair linked | 100..100          | 64                                    | 46.3 Mbit/s | 21                    | 5                     | 43                    | 4                     | 100                    | 3                      |
+| the cut, 1 contact          | 13..28            | 18                                    | 13.0 Mbit/s | 21                    | 5                     | 38                    | 5                     | 58                     | 4                      |
+| the cut, 2 contacts         | 17..34            | 20                                    | 14.5 Mbit/s | 21                    | 5                     | 38                    | 4                     | 60                     | 4                      |
+| the cut, 3 contacts         | 26..39            | 30                                    | 21.7 Mbit/s | 21                    | 5                     | 38                    | 4                     | 61                     | 4                      |
+
+Every member in turn is the phone; the figures are the worst of them, and the copies are the middle one's. As built, a publisher sends every linked member the whole stream until that member has chosen a parent, for up to 10 s (PROVISIONAL_MS); a call takes 64 links, so with every pair linked 36 of the phone's are refused. Fan: the copies one viewer sends on, ASSUMED. Reached 3 deep: the viewers who have the stream when nobody may be deeper than the code allows today (max_depth 3); the deepest viewer is with that limit lifted, everybody reached.
+
+### T16. A class of 50: the teacher shows all 49
+
+| how the call is linked      | the teacher's links | pictures that come over one link | through one member | through two | pictures the busiest member passes on | which it sends at most |
+|-----------------------------|---------------------|----------------------------------|--------------------|-------------|---------------------------------------|------------------------|
+| one room, every pair linked | 49                  | 49                               | 0                  | 0           | 0                                     | 0 kbit/s               |
+| the cut, 1 contact          | 15..21              | 18                               | 31                 | 0           | 3 (at most 4)                         | 415 kbit/s             |
+| the cut, 2 contacts         | 16..21              | 18                               | 31                 | 0           | 3 (at most 3)                         | 311 kbit/s             |
+| the cut, 3 contacts         | 22..27              | 24                               | 25                 | 0           | 2 (at most 2)                         | 207 kbit/s             |
+
+Every member in turn is the teacher; the figures are the middle one's and, where said, the worst. A picture comes to the teacher by the fewest links, and where several of the teacher's links are that near, through the one that passes on the fewest. A student's picture is asked for small: 50 kbit/s of media, 104 kbit/s on the wire.
+
+### T17. A class of 50: what one member takes in, and what the call's own traffic costs it
+
+| the call                                                      | who         | links | pictures it takes in | streams it takes | offers it sends a second | that is    | bindings it is sent when it joins |
+|---------------------------------------------------------------|-------------|-------|----------------------|------------------|--------------------------|------------|-----------------------------------|
+| as built: every pair linked, every stream taken and passed on | anybody     | 49    | 35.5 Mbit/s          | 49               | 2,450                    | 3.6 Mbit/s | 8.7 MB                            |
+| every pair linked, a viewer takes what it shows               | the teacher | 49    | 5.1 Mbit/s           | 49               | 2,450                    | 3.6 Mbit/s | 8.7 MB                            |
+| every pair linked, a viewer takes what it shows               | a student   | 49    | 1.0 Mbit/s           | 4                | 245                      | 361 kbit/s | 8.7 MB                            |
+| the cut, 2 contacts, a viewer takes what it shows             | the teacher | 18    | 5.1 Mbit/s           | 49               | 900                      | 1.3 Mbit/s | 3.2 MB                            |
+| the cut, 2 contacts, a viewer takes what it shows             | a student   | 18    | 1.0 Mbit/s           | 4                | 162                      | 238 kbit/s | 3.2 MB                            |
+
+A student shows the teacher in full and 3 others small (ASSUMED); on the cut it also passes on up to 4 small pictures for the teacher (T16). A member offers its own stream and every stream it passes on to each of its links once a second (OFFER_EVERY_MS), 184 bytes each, and a member that relays passes on every stream it takes. A new link is sent every binding its other end holds (3,543 bytes each), so a joiner is sent each of the 50 once per link. The sound is not counted.

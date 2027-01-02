@@ -92,6 +92,16 @@ UPLINKS_MBPS = (10, 20, 50)     # ASSUMED: what a fast member can send
 
 ROOMS = (16, 100, 1_000, 10_000, 100_000)
 
+# The two targets of the release: a class of 50 whose teacher shows everybody, and one slow phone's stream to 100
+SMALL_LAYER_BPS = 50_000        # docs/FEDERATION_SCALING_MODEL.md: the base layer, about 50 kbit/s
+MAX_LINKS = 64                  # src/call/recv.rs MAX_LINKS: links one call receives on
+PROVISIONAL_S = 10              # src/call/tree/room.rs PROVISIONAL_MS: a publisher sends a linked member that has not chosen
+CLASS, STREAM = 50, 101         # the class with its teacher; the phone and its hundred viewers
+LINKED = (16, CLASS, STREAM, 256, 1_000, 10_000)
+CONTACTS = (1, 2, 3)            # links a member keeps into each part beside its own, at every level of the cut
+FANS = (4, 6, 10)               # ASSUMED: copies of the phone's stream one viewer can send on
+SHOWN_BY_A_STUDENT = 3          # ASSUMED: a student shows the teacher in full and this many others small
+
 # How the list is cut: (name, digits of the hash count in this base, a cell holds at most, a level every so many digits)
 # A batch of 4 is two by two and of 9 three by three: a picture of such pictures has the shape of one.
 SHAPES = (
@@ -567,7 +577,7 @@ def t7(cuts: dict) -> None:
 
 def t13() -> None:
     """Six people for a viewer on a narrow line: six pictures, six small layers, or one batched picture."""
-    small = 50_000     # docs/FEDERATION_SCALING_MODEL.md: the base layer, about 50 kbit/s
+    small = SMALL_LAYER_BPS
     def wire(bps: int, datagram: int) -> float:
         return PICTURE_FPS * parts_on_air(int(bps / 8 / PICTURE_FPS), datagram) * 8
     rows = []
@@ -728,6 +738,229 @@ def t12() -> None:
     )
 
 
+# --------------------------------------------------------------------------
+# The two targets of the release: who links to whom, the phone's stream, the class
+# --------------------------------------------------------------------------
+def spans(c: Cut) -> dict[tuple[int, ...], tuple[int, int]]:
+    """Every part of the cut, by its digits: the run of members under it (indexes into the sorted ids)."""
+    span: dict[tuple[int, ...], tuple[int, int]] = {}
+    for path, lo, hi in c.cells:
+        for k in range(len(path) + 1):
+            a, b = span.get(path[:k], (lo, hi))
+            span[path[:k]] = (min(a, lo), max(b, hi))
+    return span
+
+
+def links_on(c: Cut, contacts: int) -> list[set[int]]:
+    """Who links to whom, as a function of the cut alone.
+
+    A member links to every member of its own cell, which is a call as built. At every level above, and for
+    each part beside its own there, it links to `contacts` members of that part: the ones whose place in their
+    part is what its own place is in its part. A link is one link whichever end names it.
+    """
+    span = spans(c)
+    g: list[set[int]] = [set() for _ in range(c.n)]
+    for path, lo, hi in c.cells:
+        for i in range(lo, hi):
+            g[i].update(j for j in range(lo, hi) if j != i)
+            for k in range(len(path)):
+                mlo, mhi = span[path[:k + 1]]
+                for d in range(c.base):
+                    other = span.get(path[:k] + (d,))
+                    if d == path[k] or other is None:
+                        continue
+                    tlo, thi = other
+                    at = (i - mlo) * (thi - tlo) // (mhi - mlo)
+                    for x in range(min(contacts, thi - tlo)):
+                        t = tlo + (at + x) % (thi - tlo)
+                        g[i].add(t)
+                        g[t].add(i)
+    return g
+
+
+def whole_room(n: int) -> list[set[int]]:
+    return [set(range(n)) - {i} for i in range(n)]
+
+
+def hops_from(g: list[set[int]], start: int) -> list[int]:
+    """Links between `start` and every member; -1 where there is no way."""
+    d = [-1] * len(g)
+    d[start] = 0
+    q = [start]
+    for u in q:
+        for v in g[u]:
+            if d[v] < 0:
+                d[v] = d[u] + 1
+                q.append(v)
+    return d
+
+
+def middle(v: list[int]) -> int:
+    return sorted(v)[len(v) // 2]
+
+
+def t14(cuts: dict) -> None:
+    rows = []
+    for n in LINKED:
+        c = cut_of(cuts, n, MAIN)
+        for k in CONTACTS if n <= 1_000 else CONTACTS[1:2]:
+            g = links_on(c, k)
+            deg = [len(x) for x in g]
+            starts = range(n) if n <= 256 else range(0, n, n // 32)
+            hops = [hops_from(g, s) for s in starts]
+            assert all(min(d) >= 0 for d in hops), "a member nobody reaches"
+            far = max(max(d) for d in hops)
+            rows.append([
+                f"{n:,}", f"{n - 1:,}", f"{k}", f"{len(c.cells):,}", f"{min(deg)}", f"{middle(deg)}", f"{max(deg)}",
+                "yes" if max(deg) <= MAX_LINKS else "no", f"{far}",
+                "every member" if n <= 256 else "32 members",
+            ])
+    table(
+        "T14. Who links to whom when the call is cut into cells",
+        ["people", "links each, every pair linked", "contacts", "cells", "links, least", "middle", "most",
+         f"within {MAX_LINKS}", "links between the farthest two", "measured from"],
+        rows,
+        "A member links to all of its own cell and, at every level above, to `contacts` members of each part "
+        "beside its own: those whose place in their part is what its own place is in its part. The list of "
+        "members gives every device the same answer. With 16 people there is one cell, and the links are the "
+        f"ones of today. The code takes {MAX_LINKS} links in a call (MAX_LINKS).",
+    )
+
+
+def spread(g: list[set[int]], phone: int, first: int, fan: int, deepest: int) -> list[int]:
+    """How deep each member takes the phone's stream; -1: not at all.
+
+    The phone sends `first` copies and everybody else `fan`. In rounds: each member without the stream asks,
+    among the members it has a link to that have the stream and a copy left, the least deep and then the first
+    in the list; one that is asked by more than it has copies for takes the first in the list. Nobody is
+    taken `deepest` deep or deeper than that.
+    """
+    depth = [-1] * len(g)
+    depth[phone] = 0
+    left = {phone: first}
+    while True:
+        asks: dict[int, list[int]] = {}
+        for v in range(len(g)):
+            if depth[v] >= 0:
+                continue
+            have = [u for u in g[v] if depth[u] >= 0 and left[u] > 0 and depth[u] < deepest]
+            if have:
+                asks.setdefault(min(have, key=lambda u: (depth[u], u)), []).append(v)
+        if not asks:
+            return depth
+        for u in sorted(asks):
+            for v in sorted(asks[u])[:left[u]]:
+                depth[v] = depth[u] + 1
+                left[v] = fan
+                left[u] -= 1
+
+
+def t15(cuts: dict) -> None:
+    n = STREAM
+    c = cut_of(cuts, n, MAIN)
+    rows = []
+    for name, g in [("one room, every pair linked", whole_room(n))] + [
+            (f"the cut, {k} contact{'s' if k > 1 else ''}", links_on(c, k)) for k in CONTACTS]:
+        phones = range(n) if name.startswith("the cut") else range(1)    # with every pair linked all are alike
+        links = [len(g[p]) for p in phones]
+        asked = middle(links)
+        row = [name, f"{min(links)}..{max(links)}", f"{min(asked, MAX_LINKS)}",
+               fmt_rate(min(asked, MAX_LINKS) * PIC_WIRE_BPS)]
+        for fan in FANS:
+            today = [sum(1 for d in spread(g, p, 1, fan, MAX_DEPTH) if d > 0) for p in phones]
+            free = [spread(g, p, 1, fan, n) for p in phones]
+            assert all(min(d) >= 0 for d in free), "a viewer without the stream"
+            row += [f"{min(today)}", f"{max(max(d) for d in free)}"]
+        rows.append(row)
+    table(
+        f"T15. One slow phone's stream to {n - 1} viewers, the phone sending one copy",
+        ["how the call is linked", "the phone's links", "copies while viewers choose, as built", "that is"]
+        + [x for fan in FANS for x in (f"fan {fan}: reached {MAX_DEPTH} deep", f"fan {fan}: deepest viewer")],
+        rows,
+        f"Every member in turn is the phone; the figures are the worst of them, and the copies are the middle one's. "
+        f"As built, a publisher sends every linked member the whole stream until that member has chosen a "
+        f"parent, for up to {PROVISIONAL_S} s (PROVISIONAL_MS); a call takes {MAX_LINKS} links, so with every pair "
+        f"linked {n - 1 - MAX_LINKS} of the phone's are refused. Fan: the copies one viewer sends on, ASSUMED. "
+        f"Reached {MAX_DEPTH} deep: the viewers who have the stream when nobody may be deeper than the code allows "
+        f"today (max_depth {MAX_DEPTH}); the deepest viewer is with that limit lifted, everybody reached.",
+    )
+
+
+def t16(cuts: dict) -> None:
+    n = CLASS
+    c = cut_of(cuts, n, MAIN)
+    small = PICTURE_FPS * parts_on_air(int(SMALL_LAYER_BPS / 8 / PICTURE_FPS), BASE_DATAGRAM) * 8
+    rows = [[
+        "one room, every pair linked", f"{n - 1}", f"{n - 1}", "0", "0", "0", fmt_rate(0),
+    ]]
+    for k in CONTACTS:
+        g = links_on(c, k)
+        own, one, two, busiest = [], [], [], []
+        for teacher in range(n):
+            d = hops_from(g, teacher)
+            own.append(sum(1 for x in d if x == 1))
+            one.append(sum(1 for x in d if x == 2))
+            two.append(sum(1 for x in d if x > 2))
+            # a picture comes by the fewest links; of the teacher's links that are that near, the least loaded
+            load: dict[int, int] = {}
+            for m in range(n):
+                if d[m] < 2:
+                    continue
+                dm = hops_from(g, m)
+                near = [u for u in g[teacher] if dm[u] == d[m] - 1]
+                u = min(near, key=lambda u: (load.get(u, 0), u))
+                load[u] = load.get(u, 0) + 1
+            busiest.append(max(load.values()) if load else 0)
+        rows.append([
+            f"the cut, {k} contact{'s' if k > 1 else ''}", f"{min(own)}..{max(own)}", f"{middle(own)}",
+            f"{middle(one)}", f"{max(two)}", f"{middle(busiest)} (at most {max(busiest)})",
+            fmt_rate(max(busiest) * small),
+        ])
+    table(
+        f"T16. A class of {n}: the teacher shows all {n - 1}",
+        ["how the call is linked", "the teacher's links", "pictures that come over one link", "through one member",
+         "through two", "pictures the busiest member passes on", "which it sends at most"],
+        rows,
+        "Every member in turn is the teacher; the figures are the middle one's and, where said, the worst. A "
+        "picture comes to the teacher by the fewest links, and where several of the teacher's links are that "
+        f"near, through the one that passes on the fewest. A student's picture is asked for small: "
+        f"{fmt_rate(SMALL_LAYER_BPS)} of media, {fmt_rate(small)} on the wire.",
+    )
+
+
+def t17(cuts: dict) -> None:
+    n = CLASS
+    small = PICTURE_FPS * parts_on_air(int(SMALL_LAYER_BPS / 8 / PICTURE_FPS), BASE_DATAGRAM) * 8
+    full = PIC_WIRE_BPS
+    links = middle([len(x) for x in links_on(cut_of(cuts, n, MAIN), 2)])
+
+    def cost(name: str, who: str, ln: int, down: float, takes: int, passes_on: int) -> list[str]:
+        offers = ln * (1 + passes_on) / OFFER_EVERY_S
+        return [name, who, f"{ln}", fmt_rate(down), f"{takes}", f"{offers:,.0f}", fmt_rate(offers * OFFER_BYTES * 8),
+                fmt_bytes(ln * n * BINDING_BYTES)]
+    rows = [
+        cost("as built: every pair linked, every stream taken and passed on", "anybody", n - 1, (n - 1) * full,
+             n - 1, n - 1),
+        cost("every pair linked, a viewer takes what it shows", "the teacher", n - 1, (n - 1) * small, n - 1, n - 1),
+        cost("every pair linked, a viewer takes what it shows", "a student", n - 1,
+             full + SHOWN_BY_A_STUDENT * small, 1 + SHOWN_BY_A_STUDENT, 1 + SHOWN_BY_A_STUDENT),
+        cost("the cut, 2 contacts, a viewer takes what it shows", "the teacher", links, (n - 1) * small, n - 1, n - 1),
+        cost("the cut, 2 contacts, a viewer takes what it shows", "a student", links,
+             full + SHOWN_BY_A_STUDENT * small, 1 + SHOWN_BY_A_STUDENT, 1 + SHOWN_BY_A_STUDENT + 4),
+    ]
+    table(
+        f"T17. A class of {n}: what one member takes in, and what the call's own traffic costs it",
+        ["the call", "who", "links", "pictures it takes in", "streams it takes", "offers it sends a second",
+         "that is", "bindings it is sent when it joins"],
+        rows,
+        f"A student shows the teacher in full and {SHOWN_BY_A_STUDENT} others small (ASSUMED); on the cut it also "
+        f"passes on up to 4 small pictures for the teacher (T16). A member offers its own stream and every stream "
+        f"it passes on to each of its links once a second (OFFER_EVERY_MS), {OFFER_BYTES} bytes each, and a member "
+        "that relays passes on every stream it takes. A new link is sent every binding its other end holds "
+        f"({BINDING_BYTES:,} bytes each), so a joiner is sent each of the {n} once per link. The sound is not counted.",
+    )
+
+
 def self_check() -> None:
     assert CHUNK_OVERHEAD == 156 and BASE_FRAME_BUDGET == 245
     assert chunk_on_air(PRESENCE_FRAME) == 464, chunk_on_air(PRESENCE_FRAME)
@@ -746,6 +979,14 @@ def self_check() -> None:
         b.ids = sorted(reversed(a.ids))
         b._cut((), 0, 1 << 64, 0, 2_000)
         assert a.cells == b.cells
+    # the links are a function of the cut: one link whichever end names it, every cell whole, and with one
+    # cell they are the links of today
+    for n in (16, CLASS, STREAM):
+        c = Cut(n, MAIN[1], MAIN[2], MAIN[3])
+        g = links_on(c, 2)
+        assert all(i in g[j] for i in range(n) for j in g[i]) and all(i not in g[i] for i in range(n))
+        assert all(j in g[i] for _, lo, hi in c.cells for i in range(lo, hi) for j in range(lo, hi) if i != j)
+        assert n > MAIN[2] or g == whole_room(n)
 
 
 def main() -> None:
@@ -766,6 +1007,10 @@ def main() -> None:
     t11()
     t12()
     t13()
+    t14(cuts)
+    t15(cuts)
+    t16(cuts)
+    t17(cuts)
 
 
 if __name__ == "__main__":
