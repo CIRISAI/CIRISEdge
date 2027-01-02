@@ -2020,24 +2020,6 @@ impl CallCore {
         }
     }
 
-    fn broadcast(&mut self, bytes: &[u8], except: Option<MemberIx>, out: &mut Vec<CoreOut>) {
-        if bytes.is_empty() {
-            return;
-        }
-        let to: Vec<MemberIx> = self
-            .links
-            .keys()
-            .copied()
-            .filter(|m| Some(*m) != except)
-            .collect();
-        for m in to {
-            out.push(CoreOut::Control {
-                to: m,
-                bytes: bytes.to_vec(),
-            });
-        }
-    }
-
     // ------------------------------------------------------------------- tree
 
     fn exec_tree(
