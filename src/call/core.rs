@@ -61,8 +61,9 @@ use super::types::{
     CallId, CodecClass, Layer, LayerPolicy, MemberIx, ReceivedFrame, Role, RoomRef, StreamId,
 };
 use super::wire::{
-    decode, encode, CallFrame, Carries, LooksAt, PictureMissing, PictureRoom, Wants,
-    BASE_FRAME_BUDGET, CHUNK_OVERHEAD, LARGE_FRAME_BUDGET, TAG_LEN,
+    binding_name, decode, encode, BindingName, BindingNames, CallFrame, Carries, LooksAt,
+    PictureMissing, PictureRoom, Wants, BASE_FRAME_BUDGET, CHUNK_OVERHEAD, LARGE_FRAME_BUDGET,
+    TAG_LEN,
 };
 use crate::mesh::budget::LineReading;
 use crate::store_port::PeerRef;
@@ -88,6 +89,31 @@ const PICTURE_MISSING_EVERY_MS: u64 = 500;
 const SLICE_BYTES: usize = 64 << 10;
 /// Members of the room's roster.
 pub const MAX_ROSTER: usize = 256;
+
+// Bindings by name ([`BindingNames`]), in a call larger than one cell.
+
+/// A new binding of this node's own goes whole to this many of its links, and
+/// by name to the others: they take it from those, and the publisher's line
+/// carries three copies, not one for each link.
+const OWN_BINDING_WHOLE: usize = 3;
+/// How long after that the other links are told its name. Whoever has not got
+/// it from a neighbour by then asks its publisher.
+const OWN_NAMES_AFTER_MS: u64 = 1_000;
+/// How long a binding asked for by name may take before the next member that
+/// holds it is asked.
+const NEEDS_AGAIN_MS: u64 = 1_000;
+/// How often a binding is asked for before it is given up. Named again by
+/// anybody, it is asked for again.
+const NEEDS_TRIES: u8 = 6;
+/// Bindings lacked at one time, and the members remembered as holding one.
+const MAX_LACKED: usize = super::auth::MAX_STREAMS;
+const LACK_HOLDERS: usize = 8;
+/// How long the end of a new link has to say what it takes before it is sent
+/// every binding whole, as a build that knows no names is.
+const VOUCH_WHOLE_AFTER_MS: u64 = 2_000;
+/// How long a name stays after its binding was replaced: a signed end is held
+/// under no stream, and is still asked for.
+const NAME_KEPT_MS: u64 = 30_000;
 /// How long a peer's link may be gone before the attendee is reported lost.
 pub const ATTENDEE_LOST_AFTER_MS: u64 = 5_000;
 /// How long with no link to anyone, while others attend, before the call is
@@ -408,9 +434,42 @@ struct LegRec {
     said: Option<usize>,
     /// The far end said it reads a picture that comes as a stream.
     pictures: bool,
+    /// The far end said its asks are whole: it is of a build that lists
+    /// bindings by name.
+    names: bool,
+    /// It was told what this node holds, as every new link is.
+    vouched: bool,
+    /// Bindings given to it by name: since when, and how many.
+    gave: (u64, u32),
     tx_total: u64,
     tx: Meter,
     rx: Meter,
+}
+
+/// A binding this node was told of by name and does not hold.
+struct Lack {
+    /// The members that said they hold it, in the order they said so.
+    holders: Vec<MemberIx>,
+    /// Which of them was asked last.
+    at: usize,
+    /// When, and how long the answer may take from then. A binding that came
+    /// and waits for the store has the time a binding waits.
+    asked_ms: u64,
+    wait_ms: u64,
+    /// How often it was asked for.
+    tries: u8,
+}
+
+/// How a binding is said to the end of a link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// The binding itself.
+    Whole,
+    /// Its name; the end asks for it if it lacks it.
+    Names,
+    /// Nothing yet: the link is new, and its end is told everything this node
+    /// holds as soon as it has said what it takes.
+    Later,
 }
 
 /// What the core remembers of a stream beyond its counters.
@@ -1098,6 +1157,16 @@ pub struct CallCore {
     /// bind a stream again.
     left_peers: HashSet<PeerRef>,
     own: BTreeMap<StreamId, OwnMeta>,
+    /// The bindings this node gives by name, its own and those it holds, and
+    /// when each was last seen to be current.
+    names: BTreeMap<BindingName, (Arc<[u8]>, u64)>,
+    /// The count of `names` at which the ones no longer current are dropped.
+    names_prune_at: usize,
+    /// Bindings told of by name and not held.
+    lacked: BTreeMap<BindingName, Lack>,
+    /// Own bindings that went whole to a few links, and when the other links
+    /// are told their names.
+    own_names_due: Vec<(u64, BindingName)>,
     /// What the room says of keeping.
     room_keeping: RoomKeeping,
     /// What the host was last told the room says.
@@ -1194,6 +1263,10 @@ impl CallCore {
             lost_reported: HashSet::new(),
             left_peers: HashSet::new(),
             own: BTreeMap::new(),
+            names: BTreeMap::new(),
+            names_prune_at: 64,
+            lacked: BTreeMap::new(),
+            own_names_due: Vec::new(),
             room_keeping: RoomKeeping::Allowed,
             room_told: None,
             keeper: false,
@@ -1556,6 +1629,10 @@ impl CallCore {
         self.lost_reported = self.lost_reported.iter().filter_map(to).collect();
         self.recv.remap_members(&map);
         self.refresh_peer_names();
+        for l in self.lacked.values_mut() {
+            l.holders = l.holders.iter().filter_map(to).collect();
+            l.at = 0;
+        }
         // Bindings are replayed against the roster: the keys are on it.
         let wires = self.bindings.all_wires();
         self.bindings = Bindings::new(self.room.clone());
@@ -1584,10 +1661,8 @@ impl CallCore {
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
         self.refresh_routes();
         // What this node vouches for goes out again.
-        let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
-        for w in own {
-            self.broadcast(&binding_msg(&w), None, out);
-        }
+        self.prune_names(now_ms);
+        self.own_bindings_again(now_ms, out);
         self.emit_reach(out);
     }
 
@@ -1653,6 +1728,9 @@ impl CallCore {
                 carries: None,
                 said: None,
                 pictures: false,
+                names: false,
+                vouched: false,
+                gave: (0, 0),
                 tx_total: 0,
                 tx: Meter::starting(0, now_ms),
                 rx: Meter::starting(0, now_ms),
@@ -1678,14 +1756,14 @@ impl CallCore {
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
         self.note_carries(out);
         // Everything this node can vouch for goes to the new peer: its own
-        // bindings, and the ones it holds.
-        let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
-        for w in own {
-            self.send_bytes(m, binding_msg(&w), out);
-        }
-        let held: Vec<Arc<[u8]>> = self.bindings.bindings_except(m);
-        for w in held {
-            self.send_bytes(m, binding_msg(&w), out);
+        // bindings, and the ones it holds. In a call larger than one cell they
+        // go once the peer has said what it takes: by name, if it lists
+        // bindings by name ([`Self::on_carries`], [`Self::vouch_late`]).
+        if !self.large() {
+            if let Some(leg) = self.legs.get_mut(&m) {
+                leg.vouched = true;
+            }
+            self.vouch_all(now_ms, m, out);
         }
         self.emit_reach(out);
     }
@@ -2507,11 +2585,11 @@ impl CallCore {
         }
         if now_ms >= self.next_announce_ms {
             self.next_announce_ms = now_ms + BINDING_REANNOUNCE_MS;
-            let own: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
-            for w in own {
-                self.broadcast(&binding_msg(&w), None, out);
-            }
+            self.own_bindings_again(now_ms, out);
         }
+        self.vouch_late(now_ms, out);
+        self.own_names_tick(now_ms, out);
+        self.lacked_tick(now_ms, out);
         // Signed ends whose reorder window has passed: the truncation verdict.
         let due: Vec<StreamId> = self
             .ending
@@ -2795,6 +2873,15 @@ impl CallCore {
         if c.whole_asks {
             self.feed_tree(now_ms, TreeIn::AsksWhole(from), out);
         }
+        // An end that says so lists bindings by name too. What this node
+        // holds goes to a new link now that its end has said what it takes.
+        let first = self.legs.get_mut(&from).is_some_and(|leg| {
+            leg.names |= c.whole_asks;
+            !std::mem::replace(&mut leg.vouched, true)
+        });
+        if first {
+            self.vouch_all(now_ms, from, out);
+        }
     }
 
     fn on_control(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<CoreOut>) {
@@ -2833,6 +2920,13 @@ impl CallCore {
             }
             return;
         }
+        if let Some(m) = BindingNames::decode(bytes) {
+            match m {
+                Ok(m) => self.on_binding_names(now_ms, from, m, out),
+                Err(e) => self.bump(e.token(), out),
+            }
+            return;
+        }
         if let Some(w) = Wants::decode(bytes) {
             match w {
                 Ok(w) => {
@@ -2862,9 +2956,18 @@ impl CallCore {
                 let r = self.bindings.accept(now_ms, u64::from(from), b);
                 match r {
                     Ok(Accepted::NeedMember { publisher }) => {
+                        self.binding_waits(now_ms, b, from);
                         out.push(CoreOut::AskMember { publisher });
                     }
                     other => {
+                        match &other {
+                            Ok(Accepted::Held) => self.binding_waits(now_ms, b, from),
+                            // Refused: it is not asked for again until named again.
+                            Err(_) => {
+                                self.lacked.remove(&binding_name(b));
+                            }
+                            Ok(_) => {}
+                        }
                         self.after_binding(now_ms, Some((from, b)), other_to_result(other), out);
                     }
                 }
@@ -2902,14 +3005,342 @@ impl CallCore {
     /// comes up here to say so, and what this node sent it before is gone. Its
     /// first word is the sign, so it is told again what a link coming up tells
     /// it: this node's own bindings, and after a leave the ones it holds too.
-    fn vouch_again(&mut self, to: MemberIx, returned: bool, out: &mut Vec<CoreOut>) {
-        let mut again: Vec<Vec<u8>> = self.own.values().map(|o| o.wire.clone()).collect();
+    fn vouch_again(&mut self, now_ms: u64, to: MemberIx, returned: bool, out: &mut Vec<CoreOut>) {
+        let mut again: Vec<Arc<[u8]>> = self.own_wires();
         if returned {
-            let held = self.bindings.bindings_except(to);
-            again.extend(held.iter().map(|w| w.to_vec()));
+            again.extend(self.bindings.bindings_except(to));
         }
-        for w in again {
-            self.send_bytes(to, binding_msg(&w), out);
+        self.vouch(now_ms, to, &again, out);
+    }
+
+    // ------------------------------------------------------ bindings by name
+
+    /// Whether this call is larger than one cell ([`super::cut::CELL`]): its
+    /// members link to a part of the others, and a binding is said by name.
+    ///
+    /// A binding is some 3,500 bytes. Said whole to every link by everybody who
+    /// holds it, a member of a call of 50 sends 3 MB of bindings as the call
+    /// starts, and a publisher with thirty links sends each of its own thirty
+    /// times every ten seconds. A call of one cell goes on as it did: a node up
+    /// to 47.11.2 may be in it, and knows no names.
+    fn large(&self) -> bool {
+        self.members.len() > super::cut::CELL
+    }
+
+    /// How a binding is said to `m`.
+    fn says_to(&self, m: MemberIx) -> Says {
+        if !self.large() {
+            return Says::Whole;
+        }
+        match self.legs.get(&m) {
+            Some(leg) if leg.names => Says::Names,
+            Some(leg) if !leg.vouched => Says::Later,
+            _ => Says::Whole,
+        }
+    }
+
+    /// This node's own current bindings.
+    fn own_wires(&self) -> Vec<Arc<[u8]>> {
+        self.own
+            .values()
+            .map(|o| Arc::from(o.wire.as_slice()))
+            .collect()
+    }
+
+    /// The name of the binding `wire`, which this node holds or made. From now
+    /// on it gives the binding to whoever asks by that name. `shared` is the
+    /// same bytes where they are held already.
+    fn name_of(&mut self, now_ms: u64, wire: &[u8], shared: Option<&Arc<[u8]>>) -> BindingName {
+        let name = binding_name(wire);
+        if let Some((_, at)) = self.names.get_mut(&name) {
+            *at = now_ms;
+            return name;
+        }
+        let held = shared.cloned().unwrap_or_else(|| Arc::from(wire));
+        self.names.insert(name, (held, now_ms));
+        self.lacked.remove(&name);
+        if self.names.len() > self.names_prune_at {
+            self.prune_names(now_ms);
+        }
+        name
+    }
+
+    /// Forget the names of bindings that are held no longer and were replaced
+    /// more than [`NAME_KEPT_MS`] ago.
+    fn prune_names(&mut self, now_ms: u64) {
+        let mut current: HashSet<BindingName> = self
+            .bindings
+            .all_wires()
+            .iter()
+            .map(|w| binding_name(w))
+            .collect();
+        current.extend(self.own.values().map(|o| binding_name(&o.wire)));
+        self.names.retain(|name, (_, at)| {
+            if current.contains(name) {
+                *at = now_ms;
+                true
+            } else {
+                now_ms.saturating_sub(*at) <= NAME_KEPT_MS
+            }
+        });
+        self.names_prune_at = 2 * self.names.len() + 64;
+    }
+
+    /// Say the bindings `wires` to `to`: whole, or by name where that end lists
+    /// bindings by name. A link too new to tell is told nothing here: it gets
+    /// everything at once ([`Self::vouch_all`]).
+    fn vouch(&mut self, now_ms: u64, to: MemberIx, wires: &[Arc<[u8]>], out: &mut Vec<CoreOut>) {
+        match self.says_to(to) {
+            Says::Later => {}
+            Says::Whole => {
+                for w in wires {
+                    self.send_bytes(to, binding_msg(w), out);
+                }
+            }
+            Says::Names => {
+                let names: Vec<BindingName> = wires
+                    .iter()
+                    .map(|w| self.name_of(now_ms, w, Some(w)))
+                    .collect();
+                for msg in BindingNames::messages(false, &names) {
+                    self.send_bytes(to, msg, out);
+                }
+            }
+        }
+    }
+
+    /// Everything this node can vouch for, to the end of a new link: its own
+    /// bindings, and the ones it holds.
+    fn vouch_all(&mut self, now_ms: u64, to: MemberIx, out: &mut Vec<CoreOut>) {
+        let mut wires = self.own_wires();
+        wires.extend(self.bindings.bindings_except(to));
+        self.vouch(now_ms, to, &wires, out);
+    }
+
+    /// A link whose end said nothing of what it takes for
+    /// [`VOUCH_WHOLE_AFTER_MS`] is of a build that says nothing: it is sent
+    /// every binding whole.
+    fn vouch_late(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        let late: Vec<MemberIx> = self
+            .legs
+            .iter()
+            .filter(|(_, l)| {
+                !l.vouched && now_ms.saturating_sub(l.up_at_ms) >= VOUCH_WHOLE_AFTER_MS
+            })
+            .map(|(m, _)| *m)
+            .collect();
+        for m in late {
+            if let Some(leg) = self.legs.get_mut(&m) {
+                leg.vouched = true;
+            }
+            self.vouch_all(now_ms, m, out);
+        }
+    }
+
+    /// This node's own bindings go to every link again: every
+    /// [`BINDING_REANNOUNCE_MS`], and after a change of the roster.
+    fn own_bindings_again(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        let own = self.own_wires();
+        let to: Vec<MemberIx> = self.links.keys().copied().collect();
+        for w in &own {
+            for m in &to {
+                if self.says_to(*m) == Says::Whole {
+                    self.send_bytes(*m, binding_msg(w), out);
+                }
+            }
+        }
+        for m in to {
+            if self.says_to(m) == Says::Names {
+                self.vouch(now_ms, m, &own, out);
+            }
+        }
+    }
+
+    /// A binding of this node's own goes out: a new one, one of a new epoch, or
+    /// a signed end. Where bindings go by name it goes whole to
+    /// [`OWN_BINDING_WHOLE`] links, and the others are told its name
+    /// [`OWN_NAMES_AFTER_MS`] later, when most have it from a neighbour.
+    fn own_binding_out(&mut self, now_ms: u64, wire: &[u8], out: &mut Vec<CoreOut>) {
+        let name = self.name_of(now_ms, wire, None);
+        let msg = binding_msg(wire);
+        let to: Vec<MemberIx> = self.links.keys().copied().collect();
+        let mut whole = 0usize;
+        let mut named = false;
+        for m in to {
+            match self.says_to(m) {
+                Says::Whole => self.send_bytes(m, msg.clone(), out),
+                Says::Names if whole < OWN_BINDING_WHOLE => {
+                    whole += 1;
+                    self.send_bytes(m, msg.clone(), out);
+                }
+                Says::Names => named = true,
+                Says::Later => {}
+            }
+        }
+        if named {
+            if self.own_names_due.len() >= MAX_ENDING {
+                self.own_names_due.remove(0);
+            }
+            self.own_names_due.push((now_ms + OWN_NAMES_AFTER_MS, name));
+        }
+    }
+
+    /// The links that take names are told the names of the own bindings that
+    /// went whole to a few of them.
+    fn own_names_tick(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        if self
+            .own_names_due
+            .first()
+            .is_none_or(|(due, _)| *due > now_ms)
+        {
+            return;
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.own_names_due)
+            .into_iter()
+            .partition(|(at, _)| *at <= now_ms);
+        self.own_names_due = later;
+        let names: Vec<BindingName> = due.into_iter().map(|(_, n)| n).collect();
+        let to: Vec<MemberIx> = self.links.keys().copied().collect();
+        for m in to {
+            if self.says_to(m) == Says::Names {
+                for msg in BindingNames::messages(false, &names) {
+                    self.send_bytes(m, msg, out);
+                }
+            }
+        }
+    }
+
+    /// A binding came from `from` and waits for the store's answer. If the
+    /// wait runs out the binding is dropped, and where bindings go by name
+    /// nobody says it again unasked: it is asked for again then.
+    fn binding_waits(&mut self, now_ms: u64, wire: &[u8], from: MemberIx) {
+        if self.says_to(from) != Says::Names {
+            return;
+        }
+        let name = binding_name(wire);
+        if let Some(l) = self.lacked.get_mut(&name) {
+            l.asked_ms = now_ms;
+            l.wait_ms = super::auth::BINDING_HOLD_MS;
+        } else if self.lacked.len() < MAX_LACKED {
+            self.lacked.insert(
+                name,
+                Lack {
+                    holders: vec![from],
+                    at: 0,
+                    asked_ms: now_ms,
+                    wait_ms: super::auth::BINDING_HOLD_MS,
+                    tries: 1,
+                },
+            );
+        }
+    }
+
+    /// The far end of `from`'s link lists bindings by name: those it asks for,
+    /// or those it holds.
+    fn on_binding_names(
+        &mut self,
+        now_ms: u64,
+        from: MemberIx,
+        m: BindingNames,
+        out: &mut Vec<CoreOut>,
+    ) {
+        if !self.links.contains_key(&from) {
+            self.bump("call_no_link", out);
+            return;
+        }
+        if m.ask {
+            // No more in ten seconds than a new link may lack: every binding
+            // held, once.
+            let most = u32::try_from(self.names.len() + 16).unwrap_or(u32::MAX);
+            for name in &m.names {
+                let Some(wire) = self.names.get(name).map(|(w, _)| Arc::clone(w)) else {
+                    self.bump("call_binding_name_unknown", out);
+                    continue;
+                };
+                let Some(leg) = self.legs.get_mut(&from) else {
+                    return;
+                };
+                if now_ms.saturating_sub(leg.gave.0) >= BINDING_REANNOUNCE_MS {
+                    leg.gave = (now_ms, 0);
+                }
+                if leg.gave.1 >= most {
+                    self.bump("call_binding_needs_over", out);
+                    return;
+                }
+                leg.gave.1 += 1;
+                self.send_bytes(from, binding_msg(&wire), out);
+            }
+            return;
+        }
+        let mut ask: Vec<BindingName> = Vec::new();
+        for name in m.names {
+            if self.names.contains_key(&name) {
+                continue;
+            }
+            if let Some(l) = self.lacked.get_mut(&name) {
+                if !l.holders.contains(&from) && l.holders.len() < LACK_HOLDERS {
+                    l.holders.push(from);
+                }
+                continue;
+            }
+            if self.lacked.len() >= MAX_LACKED {
+                self.bump("call_binding_names_full", out);
+                continue;
+            }
+            self.lacked.insert(
+                name,
+                Lack {
+                    holders: vec![from],
+                    at: 0,
+                    asked_ms: now_ms,
+                    wait_ms: NEEDS_AGAIN_MS,
+                    tries: 1,
+                },
+            );
+            ask.push(name);
+        }
+        for msg in BindingNames::messages(true, &ask) {
+            self.send_bytes(from, msg, out);
+        }
+    }
+
+    /// Ask again for the bindings that did not come, each of the next member
+    /// that said it holds it.
+    fn lacked_tick(&mut self, now_ms: u64, out: &mut Vec<CoreOut>) {
+        if self.lacked.is_empty() {
+            return;
+        }
+        let gives: HashSet<MemberIx> = self
+            .links
+            .keys()
+            .copied()
+            .filter(|m| self.says_to(*m) == Says::Names)
+            .collect();
+        let mut ask: BTreeMap<MemberIx, Vec<BindingName>> = BTreeMap::new();
+        let mut gone = 0usize;
+        self.lacked.retain(|name, l| {
+            if now_ms.saturating_sub(l.asked_ms) < l.wait_ms {
+                return true;
+            }
+            l.holders.retain(|m| gives.contains(m));
+            if l.holders.is_empty() || l.tries >= NEEDS_TRIES {
+                gone += 1;
+                return false;
+            }
+            l.at = (l.at + 1) % l.holders.len();
+            l.tries += 1;
+            l.asked_ms = now_ms;
+            l.wait_ms = NEEDS_AGAIN_MS;
+            ask.entry(l.holders[l.at]).or_default().push(*name);
+            true
+        });
+        for _ in 0..gone {
+            self.bump("call_binding_not_given", out);
+        }
+        for (to, names) in ask {
+            for msg in BindingNames::messages(true, &names) {
+                self.send_bytes(to, msg, out);
+            }
         }
     }
 
@@ -2938,6 +3369,28 @@ impl CallCore {
         if bound.publisher == self.me_ix {
             return;
         }
+        // The binding as it is passed on: the bytes that came, or the ones
+        // held. From now on it is given by name, and those who named it to
+        // this node are ways toward its publisher.
+        let held = self.bindings.wire_of(bound.stream, bound.epoch);
+        let wire: Option<Arc<[u8]>> = match (arrived, held) {
+            (Some((_, b)), Some(h)) if &*h == b => Some(h),
+            (Some((_, b)), _) => Some(Arc::from(b)),
+            (None, h) => h,
+        };
+        let mut fresh = false;
+        let named: Option<(BindingName, Vec<MemberIx>)> = wire.as_ref().map(|w| {
+            let name = binding_name(w);
+            let holders = self
+                .lacked
+                .remove(&name)
+                .map_or_else(Vec::new, |l| l.holders);
+            // One this node did not hold: of a stream it knows too, under a
+            // new key.
+            fresh = !self.names.contains_key(&name);
+            self.name_of(now_ms, w, Some(w));
+            (name, holders)
+        });
         let mut returned = false;
         if let Some(p) = &publisher_peer {
             match &bound.end {
@@ -2953,7 +3406,7 @@ impl CallCore {
         let first = !self.bound_streams.values().any(|p| *p == bound.publisher);
         self.bound_streams.insert(bound.stream, bound.publisher);
         if bound.end.is_none() && (returned || first) {
-            self.vouch_again(bound.publisher, returned, out);
+            self.vouch_again(now_ms, bound.publisher, returned, out);
         }
         let mut t = Vec::new();
         self.tree.handle(
@@ -2965,16 +3418,27 @@ impl CallCore {
             &mut t,
         );
         self.exec_tree(now_ms, t, &mut Carry::default(), out);
-        // The member it came from is a way toward its publisher.
-        if let Some((from, _)) = arrived {
-            self.feed_tree(
-                now_ms,
-                TreeIn::Via {
-                    stream: bound.stream,
-                    from,
-                },
-                out,
-            );
+        // The member it came from is a way toward its publisher, and so is
+        // each that said it holds it.
+        let came = arrived.map(|(from, _)| from);
+        let said = named
+            .iter()
+            .flat_map(|(_, holders)| holders.iter().copied());
+        let ways: Vec<MemberIx> = came
+            .into_iter()
+            .chain(said.filter(|m| Some(*m) != came))
+            .collect();
+        for from in ways {
+            if self.links.contains_key(&from) {
+                self.feed_tree(
+                    now_ms,
+                    TreeIn::Via {
+                        stream: bound.stream,
+                        from,
+                    },
+                    out,
+                );
+            }
         }
         if !known {
             self.subscribed.insert(bound.stream);
@@ -3008,14 +3472,15 @@ impl CallCore {
                     .push((bound.stream, now_ms + END_VERDICT_AFTER_MS));
             }
         }
-        // Pass a binding on to everyone but where it came from and its owner.
-        if !known || bound.end.is_some() {
-            let wire = arrived.map(|(_, b)| b.to_vec()).or_else(|| {
-                self.bindings
-                    .wire_of(bound.stream, bound.epoch)
-                    .map(|w| w.to_vec())
-            });
-            if let Some(w) = wire {
+        // Pass a binding on to everyone but where it came from and its owner:
+        // whole, or by its name to an end that lists bindings by name and has
+        // not said that it holds this one. In a call of one cell only a
+        // stream's first binding and its end are passed on: every member has
+        // a link to the publisher, which says each new one itself. In a larger
+        // call most have none, and without the binding of a new key they could
+        // open nothing after the key changed.
+        if !known || bound.end.is_some() || (fresh && self.large()) {
+            if let (Some(w), Some((name, holders))) = (wire, named) {
                 let from = arrived.map(|(f, _)| f);
                 let to: Vec<MemberIx> = self
                     .links
@@ -3024,10 +3489,16 @@ impl CallCore {
                     .filter(|m| Some(*m) != from && *m != bound.publisher)
                     .collect();
                 for m in to {
-                    out.push(CoreOut::Control {
-                        to: m,
-                        bytes: binding_msg(&w),
-                    });
+                    let bytes = match self.says_to(m) {
+                        Says::Whole => binding_msg(&w),
+                        Says::Names if !holders.contains(&m) => BindingNames {
+                            ask: false,
+                            names: vec![name],
+                        }
+                        .encode(),
+                        Says::Names | Says::Later => continue,
+                    };
+                    out.push(CoreOut::Control { to: m, bytes });
                 }
             }
         }
@@ -3200,7 +3671,7 @@ impl CallCore {
             },
         );
         self.feed_tree(now_ms, TreeIn::OwnStream { stream }, out);
-        self.broadcast(&binding_msg(&wire), None, out);
+        self.own_binding_out(now_ms, &wire, out);
         out.push(CoreOut::Event(CallEvent::TrackPublished { stream }));
     }
 
@@ -3233,7 +3704,7 @@ impl CallCore {
             final_seq: last,
         });
         if let Ok(wire) = ended.sign(self.signer.as_ref()) {
-            self.broadcast(&binding_msg(&wire), None, out);
+            self.own_binding_out(now_ms, &wire, out);
         }
         self.sender.note_ended(stream, now_ms);
         self.sender.remove_stream(stream);
@@ -3285,7 +3756,7 @@ impl CallCore {
                 }));
             }
             // The new binding goes out before the first chunk of the new epoch.
-            self.broadcast(&binding_msg(&wire), None, out);
+            self.own_binding_out(now_ms, &wire, out);
         }
         if !first {
             out.push(CoreOut::Event(CallEvent::KeyRolled { epoch }));

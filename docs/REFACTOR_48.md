@@ -186,11 +186,22 @@ A 48 node and a 47 node work together. Nothing that a 47 node reads has changed.
   offers it; the end that takes the stream then offers it and is asked for it like any parent. It
   carries the stream and how many members the ask has passed, holds for 3.5 s and is said again every
   second while it is needed. It goes only to an end that said the second bit of `Carries`; that bit
-  now also says "I know `Wants`, and I read an OFFER of four ancestors". A node up to 47.11.2 is
+  now also says "I know `Wants`, I read an OFFER of four ancestors, and I list bindings by name". A node up to 47.11.2 is
   never sent it. Such a node cannot ask, so a 48 node that relays and has a link to one keeps every
   stream of the call and offers it, as a 47 node does.
 - A node that does not show a stream and passes it on to nobody leaves it: it tells its parents, and
   they stop sending it. A 47 node took every stream of the call and dropped what it did not show.
+- **Bindings by name**, call control kinds `0x0F` (holds) and `0x10` (needs): a list of 1 to 255
+  names, each the first 16 bytes of the SHA-256 of a stream binding as it is sent. A binding is some
+  3,500 bytes, and a node used to send every binding it held to every link. In a call of more than
+  16 a node now tells a link the names of the bindings it holds, and the link's end asks for those it
+  lacks. A publisher sends a new binding whole to three of its links and tells the others its name a
+  second later, so its line carries three copies and not one for each link. A binding that does not
+  come is asked for from the next member that named it, six times in all. The two kinds go only to
+  an end that said the second bit of `Carries`. In a call of 16 or fewer every binding goes whole to
+  every link, as before.
+- In a call of more than 16 a node offers a link that neither takes a stream from it nor asked for it
+  four of the streams its own viewer shows each second, in turn, and no longer all of them.
 - In a call of more than 16 a stream may be five deep and an OFFER names up to four ancestors; a node
   is sent a stream only after it asked for it; and a node asks for links to the members of its cell
   and to two of every other part of the call, not to everybody (`call::cut`). In a call of 16 or

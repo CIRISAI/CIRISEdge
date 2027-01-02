@@ -127,6 +127,10 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `call_already_in_a_call` | `src/mesh/wire/call.rs` |
 | `call_attendees_full` | `src/call/core.rs` |
 | `call_binding` | `src/call/wire.rs` |
+| `call_binding_name_unknown` | `src/call/core.rs` |
+| `call_binding_names_full` | `src/call/api.rs` |
+| `call_binding_needs_over` | `src/call/api.rs` |
+| `call_binding_not_given` | `src/call/api.rs` |
 | `call_chunk_forwarded` | `src/call/recv.rs` |
 | `call_chunk_no_route` | `src/call/recv.rs` |
 | `call_chunk_stale` | `src/call/recv.rs` |
@@ -1290,4 +1294,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1281 tokens.
+1285 tokens.

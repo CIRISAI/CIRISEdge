@@ -63,8 +63,9 @@ fn said(n: &Net, node: usize) -> String {
     )
 }
 
-/// The kind of an OFFER among the control messages.
+/// The kind of an OFFER among the control messages, and of a whole binding.
 const OFFER: u8 = 0x07;
+const BINDING: u8 = 0x01;
 
 /// A picture of two layers: a small one of `small` bytes and the rest of it.
 fn layered(n: &mut Net, node: usize, stream: StreamId, i: u32, small: u32, rest: u32) {
@@ -133,6 +134,210 @@ fn depth_of(n: &Net, node: usize, stream: StreamId, publisher: usize) -> Option<
         at = next;
     }
     None
+}
+
+/// A call of 17 members, so that it is larger than one cell, with the links
+/// named and no others. Every control message is written down.
+fn large_call(links: &[(usize, usize)]) -> Net {
+    let names: Vec<String> = (0..17).map(name_of).collect();
+    let listed: Vec<(&str, u8)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), u8::try_from(i + 1).unwrap()))
+        .collect();
+    let mut net = Net::new(&listed, &[], 1);
+    for (a, b) in links {
+        net.connect(*a, *b);
+    }
+    net.run(300);
+    net
+}
+
+/// How many control messages of `kind` `from` sent `to`.
+fn sent_kind(n: &Net, from: usize, to: usize, kind: u8) -> usize {
+    n.controls
+        .iter()
+        .filter(|(f, t, b)| *f == from && *t == to && b.get(1) == Some(&kind))
+        .count()
+}
+
+fn bound_at(n: &Net, node: usize, stream: StreamId) -> bool {
+    n.nodes[node]
+        .events
+        .iter()
+        .any(|e| matches!(e, CallEvent::TrackBound { stream: s, .. } if *s == stream))
+}
+
+const HOLDS: u8 = 0x0F;
+const NEEDS: u8 = 0x10;
+
+/// In a call larger than one cell a binding is named to a link, and sent
+/// whole to the end that asks for it. 0 publishes; 1 has a link to 0 and to
+/// 2. 1 gets the binding whole, tells 2 its name, 2 asks, 1 gives it. 2 says
+/// nothing of it back to 1, which holds it.
+///
+/// Would catch: a binding sent whole to every link by everybody who holds it
+/// (3,500 bytes each: 3 MB from every member of a call of 50 as it starts); a
+/// name nobody asks for; and the end that named a binding being told of it
+/// again.
+#[test]
+fn a_binding_is_named_to_a_link_and_sent_to_the_end_that_lacks_it() {
+    let mut n = large_call(&[(0, 1), (1, 2)]);
+    let stream = publish_video(&mut n, 0);
+    n.run(500);
+    assert!(bound_at(&n, 1, stream) && bound_at(&n, 2, stream));
+    assert_eq!(
+        sent_kind(&n, 0, 1, BINDING),
+        1,
+        "whole to one of its first links"
+    );
+    assert_eq!(sent_kind(&n, 1, 2, HOLDS), 1);
+    assert_eq!(sent_kind(&n, 2, 1, NEEDS), 1);
+    assert_eq!(sent_kind(&n, 1, 2, BINDING), 1);
+    assert_eq!(sent_kind(&n, 2, 1, BINDING), 0);
+    assert_eq!(sent_kind(&n, 2, 1, HOLDS), 0);
+    assert_eq!(sent_kind(&n, 1, 0, BINDING) + sent_kind(&n, 1, 0, HOLDS), 0);
+    // Ten seconds on the publisher says its binding again: by name, and
+    // nobody asks.
+    n.run(11_000);
+    assert_eq!(sent_kind(&n, 0, 1, BINDING), 1);
+    assert!(sent_kind(&n, 0, 1, HOLDS) >= 1);
+    assert_eq!(sent_kind(&n, 1, 0, NEEDS), 0);
+    assert_eq!(sent_kind(&n, 1, 2, BINDING), 1);
+}
+
+/// A binding that does not come is asked for from the next member that named
+/// it. 3 has links to 1 and 2, which both hold 0's binding; 1 names it first
+/// and never gives it. A second later 3 asks 2.
+///
+/// Would catch: a member left without a stream for good because the first end
+/// that named its binding is gone or stuck.
+#[test]
+fn a_binding_that_does_not_come_is_asked_for_from_the_next_member() {
+    let mut n = large_call(&[(0, 1), (0, 2), (1, 3), (2, 3)]);
+    n.mute.insert((1, 3, BINDING));
+    let stream = publish_video(&mut n, 0);
+    n.run(600);
+    assert!(bound_at(&n, 1, stream) && bound_at(&n, 2, stream));
+    assert!(
+        !bound_at(&n, 3, stream),
+        "the one it asked does not give it"
+    );
+    assert_eq!(sent_kind(&n, 3, 1, NEEDS) + sent_kind(&n, 3, 2, NEEDS), 1);
+    n.run(1_000);
+    assert!(bound_at(&n, 3, stream));
+    assert_eq!(sent_kind(&n, 3, 1, NEEDS), 1);
+    assert_eq!(sent_kind(&n, 3, 2, NEEDS), 1);
+    assert_eq!(sent_kind(&n, 2, 3, BINDING), 1);
+}
+
+/// A publisher sends a new binding whole to three of its links, and tells the
+/// others its name a second later. Where those others have links to the
+/// three, they have it by then and the publisher sent three copies. Where
+/// they have not, they ask the publisher then.
+///
+/// Would catch: a phone with thirty links sending each binding thirty times,
+/// 100 kB up a line of 220 kbit/s before its first picture, and again at
+/// every change of the call's key.
+#[test]
+fn an_own_binding_goes_whole_to_three_links_and_by_name_to_the_rest() {
+    let spokes: Vec<(usize, usize)> = (1..7).map(|i| (0, i)).collect();
+    // The six have links to nobody but the publisher.
+    let mut n = large_call(&spokes);
+    let stream = publish_video(&mut n, 0);
+    n.run(500);
+    let whole = |n: &Net| (1..7).map(|i| sent_kind(n, 0, i, BINDING)).sum::<usize>();
+    let have = |n: &Net| (1..7).filter(|i| bound_at(n, *i, stream)).count();
+    assert_eq!((whole(&n), have(&n)), (3, 3));
+    n.run(1_000);
+    assert_eq!(
+        (whole(&n), have(&n)),
+        (6, 6),
+        "the rest asked when told its name"
+    );
+    // The six have links to each other too.
+    let mut all = spokes.clone();
+    for a in 1..7 {
+        for b in (a + 1)..7 {
+            all.push((a, b));
+        }
+    }
+    let mut n = large_call(&all);
+    let stream = publish_video(&mut n, 0);
+    n.run(500);
+    let have = (1..7).filter(|i| bound_at(&n, *i, stream)).count();
+    assert_eq!(have, 6, "the others took it from the three");
+    n.run(1_500);
+    let whole: usize = (1..7).map(|i| sent_kind(&n, 0, i, BINDING)).sum();
+    assert_eq!(whole, 3, "the publisher sent three copies");
+}
+
+/// In a call larger than one cell the binding of a new key reaches a member
+/// that has no link to its publisher. 2 hears 0 through 1. The call's key
+/// changes, 0 binds its stream under the new one, and 2 hears what 0 says
+/// after that.
+///
+/// Would catch: a new key's binding that stops at the publisher's own links,
+/// as in a call where every pair is linked it may. Whoever takes the stream
+/// through a relay could open nothing of it after the first change of the
+/// call's key, which every member who joins or leaves brings.
+#[test]
+fn the_binding_of_a_new_key_reaches_a_member_with_no_link_to_the_publisher() {
+    let mut n = large_call(&[(0, 1), (1, 2)]);
+    let sound = n.publish_audio(0);
+    n.run(2_000);
+    n.say(0, sound, "old key");
+    n.run(300);
+    assert_eq!(
+        n.heard(2, &name_of(0)),
+        vec!["old key".to_string()],
+        "{}",
+        n.dump()
+    );
+    for i in 0..17 {
+        n.nodes[i].keys = keys_for(&[1, 2]);
+    }
+    n.host(0, HostCmd::UseEpoch(2));
+    n.run(300);
+    n.say(0, sound, "new key");
+    n.run(300);
+    assert_eq!(
+        n.heard(2, &name_of(0)),
+        vec!["old key".to_string(), "new key".to_string()],
+        "{}",
+        n.dump()
+    );
+    assert_eq!(sent_kind(&n, 1, 2, HOLDS), 2);
+    assert_eq!(sent_kind(&n, 1, 2, BINDING), 2);
+}
+
+/// A call of one cell says bindings as it always did: whole, to every link,
+/// and no message of the two new kinds, which a node up to 47.11.2 does not
+/// know.
+#[test]
+fn a_call_of_one_cell_names_no_binding() {
+    let names: Vec<String> = (0..4).map(name_of).collect();
+    let listed: Vec<(&str, u8)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), u8::try_from(i + 1).unwrap()))
+        .collect();
+    let mut n = full_mesh(&listed);
+    let stream = publish_video(&mut n, 0);
+    n.run(11_000);
+    for i in 1..4 {
+        assert!(bound_at(&n, i, stream));
+        assert!(
+            sent_kind(&n, 0, i, BINDING) >= 2,
+            "whole, and again after ten seconds"
+        );
+    }
+    let named = n
+        .controls
+        .iter()
+        .filter(|(_, _, b)| matches!(b.get(1), Some(&HOLDS | &NEEDS)))
+        .count();
+    assert_eq!(named, 0);
 }
 
 /// A class of 50: the teacher shows all 49 students small, and every student
@@ -360,11 +565,13 @@ fn one_phones_stream_reaches_a_hundred_viewers_over_one_copy() {
 }
 
 /// A call of 50 starts, every member is told of every stream, and no table is
-/// full.
+/// full. A binding goes whole to a member about once.
 ///
 /// Would catch a bound sized for 16 people: a call that refuses its 17th
 /// attendee, the 65th stream that is not bound or not routed, and the binding
-/// that is dropped because sixteen others wait for the store.
+/// that is dropped because sixteen others wait for the store. And a binding
+/// that every member sends whole to every link: 3,500 bytes each, 3 MB from
+/// each member as the call starts.
 #[test]
 fn a_call_of_fifty_binds_every_stream() {
     const N: usize = 50;
@@ -393,8 +600,31 @@ fn a_call_of_fifty_binds_every_stream() {
         "call_attendees_full",
         "call_reorder_streams_full",
         "call_route_refused",
+        "call_binding_names_full",
+        "call_binding_needs_over",
+        "call_binding_not_given",
     ] {
         let sum: u64 = (0..N).map(|i| n.count(i, token)).sum();
         assert_eq!(sum, 0, "{token}\n{}", counted(&n));
     }
+    // Each of the 100 bindings reached 49 members. Whole it went to a member
+    // that lacked it, and three times from its publisher: not to every link of
+    // every member, which would be some 90,000 sends.
+    let whole: u64 = (0..N)
+        .map(|i| n.controls_kind.get(&(i, BINDING)).copied().unwrap_or(0))
+        .sum();
+    let reached = (streams.len() * (N - 1)) as u64;
+    let most = (0..N)
+        .max_by_key(|i| n.controls_bytes.get(i).copied().unwrap_or(0))
+        .unwrap_or(0);
+    println!(
+        "call of {N}, {} streams: {whole} whole bindings sent for {reached} deliveries; \
+         the member that said the most (node {most}) said {}",
+        streams.len(),
+        said(&n, most),
+    );
+    assert!(
+        whole <= reached * 3 / 2,
+        "{whole} whole bindings were sent for {reached} deliveries"
+    );
 }

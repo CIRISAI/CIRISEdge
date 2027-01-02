@@ -184,6 +184,9 @@ struct Net {
     controls_kind: BTreeMap<(usize, u8), u64>,
     /// The bytes of the control messages a node sent.
     controls_bytes: BTreeMap<usize, u64>,
+    /// `(from, to, kind)`: control messages of this kind never arrive, as from
+    /// an end that does not answer.
+    mute: BTreeSet<(usize, usize, u8)>,
     /// Media datagrams by `(from, to, stream)`: how many, their bytes, and the
     /// bytes of those above the base layer.
     media: BTreeMap<(usize, usize, StreamId), (u64, u64, u64)>,
@@ -251,6 +254,7 @@ impl Net {
             controls_of: BTreeMap::new(),
             controls_kind: BTreeMap::new(),
             controls_bytes: BTreeMap::new(),
+            mute: BTreeSet::new(),
             media: BTreeMap::new(),
             copies: BTreeMap::new(),
         }
@@ -473,8 +477,11 @@ impl Net {
                     if old && crate::call::wire::Carries::decode(&bytes).is_some() {
                         continue;
                     }
-                    *self.controls_of.entry(node).or_default() += 1;
                     let kind = bytes.get(1).copied().unwrap_or(0);
+                    if self.mute.contains(&(node, dst, kind)) {
+                        continue;
+                    }
+                    *self.controls_of.entry(node).or_default() += 1;
                     *self.controls_kind.entry((node, kind)).or_default() += 1;
                     *self.controls_bytes.entry(node).or_default() += bytes.len() as u64;
                     if !self.quiet {

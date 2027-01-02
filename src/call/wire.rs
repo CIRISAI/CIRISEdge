@@ -89,6 +89,8 @@ const KIND_PICTURE_MISSING: u8 = 0x0B;
 const KIND_PICTURE_ROOM: u8 = 0x0C;
 const KIND_LOOKS_AT: u8 = 0x0D;
 const KIND_WANTS: u8 = 0x0E;
+const KIND_HOLDS: u8 = 0x0F;
+const KIND_NEEDS: u8 = 0x10;
 /// [`Carries`]' flag: the sender reads a picture that comes as a stream.
 const CARRIES_PICTURE_STREAMS: u8 = 0x01;
 /// [`Carries`]' flag: the layers the sender asks for on a SUBSCRIBE are the most that
@@ -942,6 +944,100 @@ impl Wants {
     }
 }
 
+/// The name of a stream binding: the first 16 bytes of the SHA-256 of the
+/// binding as it is sent. A binding that changes in any bit (a new epoch, a
+/// signed end) has another name.
+pub type BindingName = [u8; 16];
+
+/// The name of the binding `wire`.
+#[must_use]
+pub fn binding_name(wire: &[u8]) -> BindingName {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(wire);
+    let mut name = [0u8; 16];
+    name.copy_from_slice(&h[..16]);
+    name
+}
+
+/// The most names one message lists: its count is one byte.
+pub const MAX_BINDING_NAMES: usize = 255;
+
+/// Kinds 0x0F and 0x10: bindings by name.
+///
+/// A binding is some 3,500 bytes, for it carries two signatures. In a call
+/// where every member sends every binding to every link, a member of a call
+/// of 50 sends 3 MB of them as the call starts. With `ask` off (0x0F) the
+/// sender says which bindings it holds and gives to whoever asks. With `ask`
+/// on (0x10) it asks the end that gets this to send it the bindings named.
+///
+/// The message is `ver || kind || count || count × 16 bytes`, with 1 to 255
+/// names. More after them is for later, and ignored. It is sent only to an
+/// end whose [`Carries`] said that its asks are whole; any other would count
+/// it as a message of a kind it does not know. Like [`Wants`] it is between
+/// two ends and is no [`CallFrame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingNames {
+    /// The sender asks for the bindings named; off, it says that it holds
+    /// them.
+    pub ask: bool,
+    /// The names.
+    pub names: Vec<BindingName>,
+}
+
+impl BindingNames {
+    /// The message. More than [`MAX_BINDING_NAMES`] names are cut: the caller
+    /// sends the rest in another message ([`Self::messages`]).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let n = self.names.len().min(MAX_BINDING_NAMES);
+        let mut out = Vec::with_capacity(3 + 16 * n);
+        prefix(&mut out, if self.ask { KIND_NEEDS } else { KIND_HOLDS });
+        out.push(u8::try_from(n).unwrap_or(u8::MAX));
+        for name in &self.names[..n] {
+            out.extend_from_slice(name);
+        }
+        out
+    }
+
+    /// `names` as messages, as many as they take. No name, no message.
+    #[must_use]
+    pub fn messages(ask: bool, names: &[BindingName]) -> Vec<Vec<u8>> {
+        names
+            .chunks(MAX_BINDING_NAMES)
+            .map(|c| {
+                Self {
+                    ask,
+                    names: c.to_vec(),
+                }
+                .encode()
+            })
+            .collect()
+    }
+
+    /// The message in `bytes`; `None` where it is of another kind.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Result<Self, WireError>> {
+        let (ask, body) = match bytes {
+            [CALL_VERSION, KIND_HOLDS, body @ ..] => (false, body),
+            [CALL_VERSION, KIND_NEEDS, body @ ..] => (true, body),
+            _ => return None,
+        };
+        let mut cur = Reader { rest: body };
+        let mut read = || -> Result<Self, WireError> {
+            let n = cur.u8()?;
+            if n == 0 {
+                return Err(WireError::EmptyField { field: "names" });
+            }
+            let mut names = Vec::with_capacity(usize::from(n));
+            for _ in 0..n {
+                names.push(cur.array16()?);
+            }
+            Ok(Self { ask, names })
+        };
+        Some(read())
+    }
+}
+
 /// Decode exactly one control message from the whole buffer.
 #[allow(clippy::too_many_lines)] // one arm per kind, in wire order, in one place
 pub fn decode(bytes: &[u8]) -> Result<CallFrame<'_>, WireError> {
@@ -1158,6 +1254,61 @@ mod tests {
         assert!(matches!(Wants::decode(&b[..34]), Some(Err(_))));
         assert_eq!(Wants::decode(&enc(&CallFrame::Unsubscribe(sid(5)))), None);
         assert_eq!(decode(&b).unwrap_err(), WireError::KindUnknown);
+    }
+
+    /// Would catch: the list of binding names moving its count or its names;
+    /// "holds" read as "needs"; a list of none, or one cut short, read as a
+    /// list; a later build's bytes after the names refusing it; a name that is
+    /// the same for two bindings that differ in a bit; and more than 255 names
+    /// put into one message, whose count is a byte.
+    #[test]
+    fn bindings_are_named_by_sixteen_bytes_and_listed_by_count() {
+        let names: Vec<BindingName> = (0u8..3).map(|i| [i + 1; 16]).collect();
+        for (ask, kind) in [(false, 0x0F), (true, 0x10)] {
+            let m = BindingNames {
+                ask,
+                names: names.clone(),
+            };
+            let b = m.encode();
+            assert_eq!(b.len(), 3 + 3 * 16);
+            assert_eq!((b[0], b[1], b[2]), (CALL_VERSION, kind, 3));
+            assert_eq!(&b[3..19], &[1u8; 16]);
+            assert_eq!(&b[35..51], &[3u8; 16]);
+            assert_eq!(BindingNames::decode(&b), Some(Ok(m.clone())));
+            let mut later = b.clone();
+            later.extend_from_slice(&[9, 9]);
+            assert_eq!(BindingNames::decode(&later), Some(Ok(m)));
+            assert!(matches!(BindingNames::decode(&b[..50]), Some(Err(_))));
+            assert!(matches!(
+                BindingNames::decode(&[CALL_VERSION, kind, 0]),
+                Some(Err(WireError::EmptyField { .. }))
+            ));
+            assert_eq!(decode(&b).unwrap_err(), WireError::KindUnknown);
+        }
+        assert_eq!(
+            BindingNames::decode(&enc(&CallFrame::Unsubscribe(sid(5)))),
+            None
+        );
+        let mut wire = vec![7u8; 3_500];
+        let one = binding_name(&wire);
+        wire[3_499] ^= 1;
+        assert_ne!(one, binding_name(&wire));
+        assert_eq!(one.len(), 16);
+        let many: Vec<BindingName> = (0u16..300)
+            .map(|i| {
+                let mut n = [0u8; 16];
+                n[..2].copy_from_slice(&i.to_be_bytes());
+                n
+            })
+            .collect();
+        let msgs = BindingNames::messages(true, &many);
+        assert_eq!(msgs.len(), 2);
+        let read: Vec<BindingName> = msgs
+            .iter()
+            .flat_map(|m| BindingNames::decode(m).unwrap().unwrap().names)
+            .collect();
+        assert_eq!(read, many);
+        assert!(BindingNames::messages(false, &[]).is_empty());
     }
 
     /// Would catch: a hello whose layout moves; one read with an unknown flag, cut

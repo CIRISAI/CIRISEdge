@@ -164,7 +164,8 @@ the next. Tables T14 to T17 are about that.
 
 ### 8.1 What stops them today
 
-Read in the code of `next/48`, each line by the place that does it.
+Read in the code of `next/48` as it was before branch `alm/asks`, each line by the place that does
+it. Section 8.4 says what has changed since.
 
 | What | Where | What happens |
 |---|---|---|
@@ -215,20 +216,38 @@ the stream so that it can pass it on.
 - **Joining.** A new link is sent every binding its other end holds, so a joiner is sent each
   binding once per link: 8.7 MB with every pair linked, 3.2 MB on the cut, for 177 KB of bindings.
 
-### 8.4 What the code needs, in this order
+### 8.4 What the code needed, and what it has
 
-1. The attendees, the streams and what goes with them are bounded by the roster, 256, and no
-   longer by 16. The host is told when a list is refused.
-2. Above one cell a member asks for links to its cell and its contacts, and not to everybody.
-3. A stream is asked for along the links: a viewer with nobody near who has it asks the link
-   nearest the publisher, and a relay that is asked for a stream it does not take starts to take it.
-4. A stream may be 5 deep, and an offer names that many ancestors.
-5. A publisher sends to those who have not chosen yet only as many copies as it would admit.
-6. A binding under a new key is passed on like a new one. A new link is sent a binding it has not
-   got, and not every binding its other end holds.
-7. A stream is offered where it can be used.
-8. The hosts: relaying on unless a device says otherwise, and a viewer asks for what it shows, at
-   the size it shows it.
+The list this section gave, with what stands on branch `alm/asks` against each line. "Run" means
+the two calls at the call core: 50 and 101 real cores in one process, linked as the cut says
+(`call::core::tests::big`). Whole nodes have not run them yet.
+
+| | What was needed | What the code has |
+|---|---|---|
+| 1 | Attendees, streams and what goes with them bounded by the roster, 256 | Done. The host is not yet told when a list is refused. |
+| 2 | Above one cell a member asks for links to its cell and its contacts | Done (`call::cut`, `planned_links`). |
+| 3 | A stream is asked for along the links | Done: `Wants`, control kind `0x0E`. A viewer asks the neighbour nearest the publisher by the cut and, of those equally near, the one it takes the fewest streams from. |
+| 4 | A stream may be 5 deep, and an offer names that many ancestors | Done for a call of more than 16. At 100,000 the depth has to follow the size of the call (8.6). |
+| 5 | A publisher sends nobody a copy unasked | Done for a call of more than 16. |
+| 6 | A binding goes where it is lacked, and a new key's binding is passed on | Done for a call of more than 16: bindings by name, control kinds `0x0F` and `0x10`. |
+| 7 | A stream is offered where it can be used | Done for a call of more than 16: to those who take it, those who asked, and four a second in turn to the rest. |
+| 8 | The hosts: relaying on, and a viewer asks for what it shows at the size it shows it | The hosts'. |
+
+What the run measured, against the tables:
+
+- **The class.** The teacher is handed all 49 pictures. The student that passes on the most passes
+  on 3 students' pictures, as T16 says; in the first run, before a viewer spread its asks, one
+  student passed on 70 % of what the teacher took in.
+- **The phone.** All 100 viewers are handed the stream, the deepest 5 deep (T15: 4 or 5). The phone
+  sends the stream to one member.
+- **Offers.** The teacher sent 725 a second before line 7 and 85 after it.
+- **Bindings.** T17's 3.2 MB for each member as the call starts was measured: 3.3 MB from the
+  teacher in 13 s, nearly all of it bindings. By name it is 1.1 MB from the busiest member and some
+  180 KB from the average one, and the phone's whole control traffic fell from 154 KB to 25 KB.
+
+What is left for the two calls: whole nodes (being let in takes a real group, 8.5); a class whose
+students are on devices that do not relay; and a standby parent, which sends a viewer of the small
+picture a second copy of all it takes.
 
 ### 8.5 What these tables do not cover
 
