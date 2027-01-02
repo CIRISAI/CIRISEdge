@@ -1,0 +1,379 @@
+# FSD — Calls beyond one room: rooms nested in rooms, a quantitative model
+
+**Revision of 2027-01-01, for edge `next/48`.**
+
+**Status:** a model, not a measurement, and not a design that is ruled. Every table below is the
+output of `tools/models/call_cells.py` (`python3 -I tools/models/call_cells.py`; standard library,
+no random draws, no network, no cargo), pasted verbatim. Two runs print the same bytes. The script
+copies each constant from the code or from the Constitution with its source beside it, marks what
+it assumes as ASSUMED, replays the Constitution's own model's numbers, and refuses to print if a
+check of its own fails.
+
+**The question.** A call is to hold 100,000 people: each shown as a dot, and any subset a viewer
+chooses shown in full. Which structure keeps every cost one device pays independent of the number
+of people, when the only thing all devices share is what the kernel gives them identically?
+
+**Sources, in order of authority:** CIRISConstitution `rc26`: CC 5.3.3.3 (the presence frame),
+CC 5.3.3.5 (the binding), CC 5.3.3.9 (layered multipath, the presence floor, "a receiver subscribes
+the senders it chooses"), CC 6.1.6 (the relay tree as a function of signed inputs), and its model
+`formal/alm`. CIRISKernel `kernel/KERNEL.md` sections 1, 7 and 8. In this repository
+`src/call/wire.rs`, `src/call/parts.rs`, `src/call/core.rs`, `src/call/auth.rs`,
+`src/call/recv.rs`, `src/call/tree/`, `src/mesh/wire/mls.rs`, `src/rooms/mls/`. The measured picture
+rate is from CIRISEdge#1322.
+
+**Given, derived, assumed.** *Given*: a constant in the code or in the Constitution. *Derived*:
+computed by the script from given figures. *ASSUMED*: how long a member stays (30 minutes), the
+share of members who are fast, what a fast member can send, the cost of one signature check, how
+fast a second batcher takes over, and how often a level renews its picture. No table depends on an
+assumed figure without saying so under it.
+
+## 1. What the existing models say, and where they stop
+
+| Model | Largest room it runs | What it counts | What it leaves out |
+|---|---|---|---|
+| Constitution, `formal/alm` | a worked tree of 8; the headline is one division | 32 bytes a second for a sender's presence; 19,531 senders on 5 Mbit/s | the presence frame as the text now has it (176 bytes), the chunk around it, keys, joins, control |
+| CEWP, `cewp-sim/src/alm.rs` | replays the above | the same constants | the same; and it falls back to the lowest layer when the room is over budget, and calls that a fit |
+| CEWP, `cewp-sim/src/media.rs` | 24 | bytes on the wire for each chunk, loss in bursts | presence; more than one level of relays |
+| Edge, `src/call/tree/closed_loop_sim.rs` | 1,000 listeners of one stream | the real controller: admission, moves, loss, people leaving | more than one stream a viewer; presence; keys; joins |
+
+None was run above 5,000 people and none counts what a viewer takes in from many senders at once.
+Counted on the wire, a presence frame is 464 bytes and not 176, so a 5 Mbit/s line takes 6,734
+senders at the slowest allowed rate, not 19,531 (T1).
+
+## 2. One room does not reach it
+
+With the limits of the code lifted and nothing else changed, one member of a room of 100,000
+(T2, T8):
+
+- is sent 283 Mbit/s of bindings and 147 Mbit/s of offers, for streams it may never take;
+- holds a key tree of 765 MB, which is also what one joiner must be sent; stored, the tree passes
+  the size that is restored after a restart near 2,400 people;
+- processes every join and leave of the room, and every sender's binding again at every new key:
+  1.4 Gbit/s when people stay half an hour.
+
+Taking only the senders one chooses (CC 5.3.3.9 as written) cures the media and the bindings. The
+keys, the joins and the member list stay as large as the room, and everybody's presence as their
+own signed stream is 74 Mbit/s and 20,000 signature checks a second.
+
+## 3. The structure that does: a cell is a call, and a cell of cells is a cell
+
+**A cell** is a call as it is built today: at most 16 members, each in contact with each, one key
+group, one relay tree for each stream. Seen from outside, a cell behaves as one member:
+
+- it sends **one batched picture** of its members, made by a fast member of the cell;
+- a stream from outside is taken in once and shared inside;
+- a member's own stream is asked for at the cell, and the cell's fast members pass it on, so a
+  phone sends each stream once.
+
+Cells group in fours (two by two) or nines (three by three), and the groups group again, up to one
+picture of the whole room. A batch of 4 or 9 has the shape of one picture, so every level tiles
+as whole pictures. Eight or six do not.
+
+**Who tiles.** Composing a batched picture is the Server's or the app's work, and they may cut and
+arrange as they like. Edge groups in fours or nines so that they need not: what is batched arrives
+as whole tiles. A cell keeps its place in every picture above it, so people who come and go inside
+a cell change that cell's tile and nothing else.
+
+**Which cell a member is in is a function of the member list alone.** A member's place is the
+leading digits of a hash of its id. A cell is the longest run of leading digits under which at
+most 16 members sit. Whatever the order in which people came, every holder of the same list
+computes the same cells (the script checks this), and nobody negotiates a place.
+
+**Who batches is a rank, not an election.** The duty for a part goes to the fast member who ranks
+first under a hash of the part and the member. A member takes a duty when it sees no picture of
+its part, after a wait in the order of its rank, as the call's Commit turn works today. Two
+batchers of one part both send and a viewer takes either, so a disagreement costs a duplicate and
+never a gap.
+
+**What the kernel provides, and what stays with Edge.** The kernel gives every holder of the same
+rows the same member list, in any order of arrival (KERNEL.md sections 1 and 7). Link and load
+decisions are not a function of rows and stay outside it (section 8). So the cut and the ranks
+rest on the list; which link, which relay, and whether a batcher is alive are decided live, as the
+relay tree does today (CC 6.1.6: the function is pinned, the choice of a parent is Edge's).
+
+## 4. What the tables show
+
+For 100,000 people, cut in fours with cells of at most 16:
+
+- **One device's costs stop growing.** It knows its cell and the batchers on its path, holds a key
+  tree of 122 KB at most, and re-keys when one of its own cell comes or goes, every 143 s (T8, T10).
+- **Everybody as dots is one picture**, or 1,024 batched presence frames. At the top a person has
+  about one pixel of a 640 x 360 picture: a dot (T4, T5). Below about 1,000 people each sender's
+  own presence stream is cheaper than a batched picture, and cells are not needed for the dots.
+- **Six people for a viewer on a narrow line** are 4.3 Mbit/s as six pictures, 622 kbit/s as six
+  small layers from their senders, and 438 kbit/s as one batched picture: a tenth, and the only one
+  of the three that a 500 kbit/s line takes (T13).
+- **The room's whole upload bounds what can be asked**, whatever the tree. With a fifth of the
+  members fast and 20 Mbit/s each, a viewer can be sent 3.6 pictures. Six in full and the room are
+  7 (T12). Batching the six is what brings the ask under what the room can send.
+- **A fifth of the members must be fast.** With a tenth, 1 to 7 people in 100 are batched by nobody
+  (T7). With a fifth, every cell with nobody fast is taken in one or two parts up, and a fast
+  member holds one duty on average and three at most, if a duty goes first to a fast member who
+  holds none. If the batcher of a part also batches the part above, one member holds eight.
+- **Cells of 4 or of 9 are too small to have a batcher each**: half the people sit in cells of one
+  or two (T3, T6). The batch is four or nine; the cell is sixteen.
+- **Fours are deep, nines and sixteens wide**: eight levels with four pictures in at each, five
+  with nine, or four with sixteen (T3, T7). It is one tree in each case: a batcher with room takes
+  two levels of fours in one step.
+
+## 5. What it costs
+
+- **A batched picture is the batcher's word.** It is signed by the member who made it, not by the
+  people in it. A person's own stream, taken in full, is signed by that person as today, so a
+  viewer can check any dot by taking the stream behind it.
+- **A dot is old.** Each level renews its picture on its own clock: up to 9 s at the top of eight
+  levels of fours, 5 s with nines (T9).
+- **A stream that everybody watches** needs more than the code's 3 hops beyond 3,615 listeners,
+  and loss adds up along the hops: 0.5 % at 0.1 % a hop over five hops, without repair (T11).
+- **Places are sparse.** A cut by fours fills a cell of 16 with 6 on average, so under half of the
+  places in a picture are used (T3).
+
+## 6. What the model does not cover
+
+- How the key of a batched picture reaches everybody who may see it. The tables count each cell
+  as its own key group. A public room's streams are signed and not sealed (CC 5.1, the
+  public-broadcast exemption), which needs no key; a private room needs keys handed down the levels.
+- How a device learns the cells above its own without holding the whole member list.
+- The work of making a batched picture: decoding, composing and encoding are the app's. Edge picks
+  no codec (CC 5.3.3.3).
+- Loss in bursts, the time a stream takes to start, and the move of a listener between relays:
+  `closed_loop_sim.rs` has these for one stream, and a run of it inside one cell stands as it is.
+- Whether real groups are spread as a hash spreads them. People who share a room already, a family
+  or a community, could form a cell by that, with fewer links across the world. Not modelled.
+
+## 7. What is open, and whose it is
+
+| Whose | What |
+|---|---|
+| Constitution | What a batched picture is as a stream: what its binding names, what it claims, whether being in the call is consent to be batched. The cut of the member list as a pinned function with vectors, as CC 6.1.6 has for the tree. Keys for a private room larger than one key group. Presence frames made by a batcher. Its model's presence rate, counted on the wire. |
+| Kernel and Persist | The member list of one part without the whole list, with the proof that a run of digits holds at most, or more than, the cap. |
+| Client | Composing and encoding a batched picture; sending a small and a large picture. |
+| Edge | First everything a cell needs inside, which is CIRISEdge#1322: a relay asks for the most it and its listeners need, a listener's ask is obeyed, a stream can be declined, and the eighth person is let in. Then the presence frame (codec `0x05`), which the code refuses today. Then the cut, the duty by rank, streams asked across cells, and more than 3 hops. |
+
+## 8. Tables
+
+
+### T0. One picture of 500 kbit/s on the wire
+
+| how it travels                                            | on the wire | times the media | signatures a second |
+|-----------------------------------------------------------|-------------|-----------------|---------------------|
+| with a node up to 47.8.0 in the call: 245 bytes a chunk   | 1.1 Mbit/s  | 2.16            | 255                 |
+| a picture a chunk, divided for a link at MTU 500          | 724 kbit/s  | 1.45            | 15                  |
+| a picture a chunk, divided for a direct link at MTU 1,400 | 588 kbit/s  | 1.18            | 15                  |
+
+The tables below count the middle row.
+
+### T1. One sender's presence, and the senders a line takes
+
+| rate counted              | bytes/s a sender | cellular (500 kbit/s) | wifi (5.0 Mbit/s) | home (20.0 Mbit/s) |
+|---------------------------|------------------|-----------------------|-------------------|--------------------|
+| the Constitution's model  | 32               | 1,953                 | 19,531            | 78,125             |
+| the frame alone, 1 in 5 s | 35.2             | 1,775                 | 17,755            | 71,022             |
+| on the wire, 1 in 5 s     | 92.8             | 673                   | 6,734             | 26,939             |
+| on the wire, 2 a second   | 928.0            | 67                    | 673               | 2,693              |
+
+One frame is 176 bytes of picture in a chunk of 332, 464 bytes on the wire: 2.6 times the picture. Every frame is one signature to check.
+
+### T2. One room: what one member takes in, with every other member sending presence only
+
+| people  | dots, 1 in 5 s | checks/s | bindings, each 10 s | offers, each 1 s | key tree held = Welcome | one Commit |
+|---------|----------------|----------|---------------------|------------------|-------------------------|------------|
+| 16      | 11 kbit/s      | 3        | 43 kbit/s           | 22 kbit/s        | 122 KB                  | 29 KB      |
+| 100     | 73 kbit/s      | 20       | 281 kbit/s          | 146 kbit/s       | 765 KB                  | 36 KB      |
+| 1,000   | 742 kbit/s     | 200      | 2.8 Mbit/s          | 1.5 Mbit/s       | 7.7 MB                  | 44 KB      |
+| 10,000  | 7.4 Mbit/s     | 2,000    | 28.3 Mbit/s         | 14.7 Mbit/s      | 76.5 MB                 | 53 KB      |
+| 100,000 | 74.2 Mbit/s    | 20,000   | 283.4 Mbit/s        | 147.2 Mbit/s     | 765.0 MB                | 60 KB      |
+
+Dots: each sender's own signed presence stream at the slowest allowed rate. Bindings and offers: as the code sends them today, to every linked member, whether or not the stream is taken. The key tree is stored about 3.6 times larger than this, and a stored field over 64 MiB is not restored after a restart: that is passed near 2,436 people.
+
+### T3. The member list cut into cells
+
+| people  | shape                            | cells  | mean size | least | most | people in a cell of 1 or 2 | levels above the cells | parts a level batches at most |
+|---------|----------------------------------|--------|-----------|-------|------|----------------------------|------------------------|-------------------------------|
+| 16      | fours, cells of 16               | 1      | 16.0      | 16    | 16   | 0.0 %                      | 1                      | 4                             |
+| 100     | fours, cells of 16               | 16     | 6.2       | 1     | 12   | 3.0 %                      | 2                      | 4                             |
+| 1,000   | fours, cells of 16               | 148    | 6.8       | 1     | 16   | 2.1 %                      | 4                      | 4                             |
+| 10,000  | fours, cells of 16               | 1,079  | 9.3       | 1     | 16   | 0.2 %                      | 6                      | 4                             |
+| 100,000 | fours, cells of 16               | 15,834 | 6.3       | 1     | 16   | 1.3 %                      | 8                      | 4                             |
+| 100,000 | fours, cells of 4                | 48,055 | 2.1       | 1     | 4    | 48.6 %                     | 10                     | 4                             |
+| 100,000 | fours, cells of 16, levels of 16 | 15,834 | 6.3       | 1     | 16   | 1.3 %                      | 4                      | 16                            |
+| 100,000 | nines, cells of 9                | 46,346 | 2.2       | 1     | 9    | 46.7 %                     | 6                      | 9                             |
+| 100,000 | nines, cells of 16               | 23,045 | 4.3       | 1     | 16   | 17.0 %                     | 5                      | 9                             |
+| 100,000 | halves, cells of 16, levels of 4 | 8,941  | 11.2      | 2     | 16   | 0.0 %                      | 8                      | 4                             |
+
+Computed by placing every member; no average is assumed. "Halves" cuts a cell in two and is there to compare: it fills cells better, and its cells are half tiles.
+
+### T4. The batched pictures of 100,000 people: fours, cells of 16
+
+| level (digits) | pictures at it | people in one, mean | most    | places in the picture, usual | pixels a place in 640 x 360 | a person is                  | pixels a place, the deepest cell |
+|----------------|----------------|---------------------|---------|------------------------------|-----------------------------|------------------------------|----------------------------------|
+| 7              | 5              | 18                  | 19      | 64                           | 3,600.0 (60 a side)         | a thumbnail                  | 3,600.0                          |
+| 6              | 3,917          | 25                  | 44      | 64                           | 3,600.0 (60 a side)         | a thumbnail                  | 900.0                            |
+| 5              | 1,024          | 98                  | 130     | 256                          | 900.0 (30 a side)           | a thumbnail                  | 225.0                            |
+| 4              | 256            | 391                 | 445     | 1,024                        | 225.0 (15 a side)           | the size of a presence frame | 56.2                             |
+| 3              | 64             | 1,562               | 1,656   | 4,096                        | 56.2 (8 a side)             | a few pixels                 | 14.1                             |
+| 2              | 16             | 6,250               | 6,424   | 16,384                       | 14.1 (4 a side)             | a few pixels                 | 3.5                              |
+| 1              | 4              | 25,000              | 25,179  | 65,536                       | 3.5 (2 a side)              | a dot                        | 0.9                              |
+| 0              | 1              | 100,000             | 100,000 | 262,144                      | 0.9 (1 a side)              | a dot                        | 0.2                              |
+
+Each level's picture is made from the parts below it, each part in its own place, so a cell's place in every picture is fixed by the leading digits of its members' hashes, and people who come and go inside a cell move nothing outside it. A cell counts as its cap in places, used or not; how they are arranged is the composer's. One picture at any level costs its taker one picture's rate, whatever the number of people in it.
+
+### T4. The batched pictures of 100,000 people: nines, cells of 9
+
+| level (digits) | pictures at it | people in one, mean | most    | places in the picture, usual | pixels a place in 640 x 360 | a person is                  | pixels a place, the deepest cell |
+|----------------|----------------|---------------------|---------|------------------------------|-----------------------------|------------------------------|----------------------------------|
+| 5              | 1              | 10                  | 10      | 81                           | 2,844.4 (53 a side)         | a thumbnail                  | 2,844.4                          |
+| 4              | 6,149          | 16                  | 32      | 81                           | 2,844.4 (53 a side)         | a thumbnail                  | 316.0                            |
+| 3              | 729            | 137                 | 176     | 729                          | 316.0 (18 a side)           | the size of a presence frame | 35.1                             |
+| 2              | 81             | 1,235               | 1,327   | 6,561                        | 35.1 (6 a side)             | a few pixels                 | 3.9                              |
+| 1              | 9              | 11,111              | 11,273  | 59,049                       | 3.9 (2 a side)              | a dot                        | 0.4                              |
+| 0              | 1              | 100,000             | 100,000 | 531,441                      | 0.4 (1 a side)              | a dot                        | 0.0                              |
+
+Each level's picture is made from the parts below it, each part in its own place, so a cell's place in every picture is fixed by the leading digits of its members' hashes, and people who come and go inside a cell move nothing outside it. A cell counts as its cap in places, used or not; how they are arranged is the composer's. One picture at any level costs its taker one picture's rate, whatever the number of people in it.
+
+### T5. What one viewer takes in: 6 people in full and everyone else as dots
+
+| people  | ONE          | CHOSEN      | checks/s | CELLS, the room as one picture | checks/s | CELLS, the room as batched frames | frames | checks/s |
+|---------|--------------|-------------|----------|--------------------------------|----------|-----------------------------------|--------|----------|
+| 16      | 10.9 Mbit/s  | 4.3 Mbit/s  | 92       | 5.1 Mbit/s                     | 105      | 4.3 Mbit/s                        | 1      | 90       |
+| 100     | 71.7 Mbit/s  | 4.4 Mbit/s  | 109      | 5.1 Mbit/s                     | 105      | 4.3 Mbit/s                        | 1      | 90       |
+| 1,000   | 723.1 Mbit/s | 5.1 Mbit/s  | 289      | 5.1 Mbit/s                     | 105      | 4.3 Mbit/s                        | 4      | 91       |
+| 10,000  | 7.2 Gbit/s   | 11.8 Mbit/s | 2,089    | 5.1 Mbit/s                     | 105      | 4.4 Mbit/s                        | 64     | 103      |
+| 100,000 | 72.4 Gbit/s  | 78.6 Mbit/s | 20,089   | 5.1 Mbit/s                     | 105      | 5.1 Mbit/s                        | 1,024  | 295      |
+
+A picture is 724 kbit/s on the wire (T0). CHOSEN: every other sender's own presence stream at 1 frame in 5 s. The room as one picture: the batched picture of the top level, at a full picture's rate. The room as batched frames: presence frames made by batchers, each holding at most 256 people, at the same slowest rate. Own presence streams cost less than one batched picture up to 983 people; batched frames cost less than own streams from the first level on. While a viewer zooms in it takes one picture more. The sound of the 6 is 144 kbit/s more in every column.
+
+### T6. Cells with nobody fast enough to batch, 100,000 people
+
+| shape                            | fast members | cells with none | people in them | cells with fewer than two |
+|----------------------------------|--------------|-----------------|----------------|---------------------------|
+| fours, cells of 4                | 10 %         | 80.8 %          | 76.9 %         | 98.6 %                    |
+| fours, cells of 4                | 20 %         | 64.3 %          | 57.9 %         | 94.6 %                    |
+| fours, cells of 4                | 33 %         | 46.3 %          | 38.3 %         | 86.5 %                    |
+| fours, cells of 4                | 50 %         | 29.1 %          | 21.5 %         | 73.7 %                    |
+| fours, cells of 16               | 10 %         | 53.5 %          | 48.4 %         | 86.9 %                    |
+| fours, cells of 16               | 20 %         | 28.2 %          | 22.8 %         | 64.3 %                    |
+| fours, cells of 16               | 33 %         | 12.1 %          | 8.2 %          | 38.3 %                    |
+| fours, cells of 16               | 50 %         | 4.1 %           | 2.2 %          | 17.7 %                    |
+| fours, cells of 16, levels of 16 | 10 %         | 53.5 %          | 48.4 %         | 86.9 %                    |
+| fours, cells of 16, levels of 16 | 20 %         | 28.2 %          | 22.8 %         | 64.3 %                    |
+| fours, cells of 16, levels of 16 | 33 %         | 12.1 %          | 8.2 %          | 38.3 %                    |
+| fours, cells of 16, levels of 16 | 50 %         | 4.1 %           | 2.2 %          | 17.7 %                    |
+| nines, cells of 9                | 10 %         | 80.5 %          | 74.9 %         | 98.2 %                    |
+| nines, cells of 9                | 20 %         | 64.0 %          | 55.4 %         | 93.8 %                    |
+| nines, cells of 9                | 33 %         | 46.3 %          | 36.3 %         | 85.4 %                    |
+| nines, cells of 9                | 50 %         | 29.3 %          | 20.3 %         | 73.2 %                    |
+| nines, cells of 16               | 10 %         | 69.2 %          | 47.1 %         | 91.4 %                    |
+| nines, cells of 16               | 20 %         | 50.6 %          | 27.0 %         | 80.2 %                    |
+| nines, cells of 16               | 33 %         | 34.4 %          | 15.3 %         | 67.7 %                    |
+| nines, cells of 16               | 50 %         | 20.7 %          | 7.8 %          | 54.9 %                    |
+| halves, cells of 16, levels of 4 | 10 %         | 32.6 %          | 30.3 %         | 69.5 %                    |
+| halves, cells of 16, levels of 4 | 20 %         | 10.0 %          | 8.5 %          | 34.2 %                    |
+| halves, cells of 16, levels of 4 | 33 %         | 2.0 %           | 1.4 %          | 10.3 %                    |
+| halves, cells of 16, levels of 4 | 50 %         | 0.2 %           | 0.1 %          | 1.9 %                     |
+
+Whether a member is fast is drawn apart from its place, so a cell's luck is what the list gives. A cell with none is taken in by the part above it (T7).
+
+### T7. The work of the fast members, 100,000 people
+
+| shape                            | fast members | duties per 100 people | duties per fast member | most on one, leaders lead on | most on one, one each first | people of cells with nobody fast: taken in at their part / one above / higher / nowhere | people one member batches, mean / most | most batched pictures a level's batcher takes |
+|----------------------------------|--------------|-----------------------|------------------------|------------------------------|-----------------------------|-----------------------------------------------------------------------------------------|----------------------------------------|-----------------------------------------------|
+| fours, cells of 4                | 10 %         | 21.7                  | 2.18                   | 9                            | 9                           | 32.8 / 27.3 / 10.27 / 6.50 %                                                            | 9.4 / 16                               | 5                                             |
+| fours, cells of 4                | 20 %         | 35.2                  | 1.76                   | 9                            | 9                           | 39.2 / 16.6 / 2.20 / 0.00 %                                                             | 5.1 / 16                               | 6                                             |
+| fours, cells of 4                | 33 %         | 48.1                  | 1.44                   | 9                            | 7                           | 32.5 / 5.6 / 0.20 / 0.00 %                                                              | 3.3 / 16                               | 6                                             |
+| fours, cells of 16               | 10 %         | 14.4                  | 1.44                   | 7                            | 7                           | 30.8 / 8.9 / 3.02 / 5.62 %                                                              | 9.7 / 16                               | 8                                             |
+| fours, cells of 16               | 20 %         | 19.6                  | 0.98                   | 8                            | 3                           | 21.0 / 1.8 / 0.07 / 0.00 %                                                              | 7.0 / 16                               | 7                                             |
+| fours, cells of 16               | 33 %         | 21.0                  | 0.63                   | 7                            | 2                           | 8.2 / 0.0 / 0.00 / 0.00 %                                                               | 6.4 / 16                               | 6                                             |
+| fours, cells of 16, levels of 16 | 10 %         | 13.4                  | 1.34                   | 4                            | 4                           | 30.9 / 14.2 / 0.73 / 2.55 %                                                             | 9.9 / 16                               | 21                                            |
+| fours, cells of 16, levels of 16 | 20 %         | 18.6                  | 0.93                   | 4                            | 2                           | 21.0 / 1.8 / 0.00 / 0.00 %                                                              | 6.9 / 16                               | 23                                            |
+| fours, cells of 16, levels of 16 | 33 %         | 19.9                  | 0.60                   | 5                            | 2                           | 8.2 / 0.0 / 0.00 / 0.00 %                                                               | 6.4 / 16                               | 18                                            |
+| nines, cells of 9                | 10 %         | 15.6                  | 1.57                   | 6                            | 6                           | 53.4 / 16.9 / 1.65 / 2.97 %                                                             | 9.7 / 16                               | 11                                            |
+| nines, cells of 9                | 20 %         | 26.5                  | 1.32                   | 6                            | 4                           | 51.6 / 3.8 / 0.00 / 0.00 %                                                              | 5.1 / 16                               | 12                                            |
+| nines, cells of 9                | 33 %         | 38.5                  | 1.15                   | 6                            | 3                           | 36.0 / 0.3 / 0.00 / 0.00 %                                                              | 3.2 / 16                               | 13                                            |
+| nines, cells of 16               | 10 %         | 12.4                  | 1.24                   | 5                            | 4                           | 34.1 / 11.8 / 1.24 / 0.00 %                                                             | 10.4 / 16                              | 29                                            |
+| nines, cells of 16               | 20 %         | 16.9                  | 0.84                   | 5                            | 3                           | 25.6 / 1.3 / 0.00 / 0.00 %                                                              | 7.3 / 16                               | 22                                            |
+| nines, cells of 16               | 33 %         | 21.8                  | 0.65                   | 5                            | 2                           | 15.2 / 0.0 / 0.00 / 0.00 %                                                              | 5.4 / 16                               | 11                                            |
+| halves, cells of 16, levels of 4 | 10 %         | 12.9                  | 1.29                   | 8                            | 7                           | 10.6 / 12.4 / 5.98 / 1.35 %                                                             | 11.5 / 16                              | 11                                            |
+| halves, cells of 16, levels of 4 | 20 %         | 14.2                  | 0.71                   | 8                            | 3                           | 6.3 / 2.2 / 0.01 / 0.00 %                                                               | 11.2 / 16                              | 7                                             |
+| halves, cells of 16, levels of 4 | 33 %         | 14.2                  | 0.43                   | 8                            | 2                           | 1.4 / 0.1 / 0.00 / 0.00 %                                                               | 11.2 / 16                              | 5                                             |
+
+A duty is one batched picture to make: of a cell, or of a level's part. "Leaders lead on": a level's duty goes to one of the batchers below it, so the one at the top holds a duty at every level. "One each first": it goes to a fast member below who holds none, while there is one. A cell with nobody fast is taken in by a fast member of the part above who holds no duty, or by a batcher there up to 16 people in all, or one part further up. Ranks are a hash of the part and the member, so every holder of the same list computes the same. A member who batches 16 people takes 10.9 Mbit/s in, as pictures are sent today.
+
+### T8. People come and go: who has work to do
+
+| people  | joins + leaves a second | ONE: members who process each | one Commit | Welcomes a Commit | bindings re-sent, each member takes in | CELLS: members who process each | a cell changes every | a Welcome at most | people whose cell changes per join |
+|---------|-------------------------|-------------------------------|------------|-------------------|----------------------------------------|---------------------------------|----------------------|-------------------|------------------------------------|
+| 16      | 0.02                    | 16                            | 29 KB      | 61 KB             | 8 kbit/s                               | 16.0                            | 56 s                 | 122 KB            | 17.00                              |
+| 100     | 0.11                    | 100                           | 36 KB      | 382 KB            | 312 kbit/s                             | 6.2                             | 144 s                | 122 KB            | 0.00                               |
+| 1,000   | 1.11                    | 1,000                         | 53 KB      | 8.5 MB            | 14.2 Mbit/s                            | 6.8                             | 133 s                | 122 KB            | 1.59                               |
+| 10,000  | 11.11                   | 10,000                        | 215 KB     | 850.0 MB          | 141.7 Mbit/s                           | 9.3                             | 97 s                 | 122 KB            | 0.38                               |
+| 100,000 | 111.11                  | 100,000                       | 1.8 MB     | 85.0 GB           | 1.4 Gbit/s                             | 6.3                             | 143 s                | 122 KB            | 0.32                               |
+
+ASSUMED: a member stays 30 minutes. In one room the joins of 2 s go into one Commit, every member moves to the new key, and every sender sends its binding again under it. In cells only the cell of the one who came or went does that (fours, cells of 16).
+
+### T9. A batcher leaves; the age of a dot; a stream carried down the same levels
+
+| people  | batchers between a person and the whole-room picture | dots not renewed, one batcher a part | with two  | oldest a dot can be | lost end to end at 0.1 % a hop | at 1 % | at 5 % |
+|---------|------------------------------------------------------|--------------------------------------|-----------|---------------------|--------------------------------|--------|--------|
+| 1,000   | 5                                                    | 0.56 %                               | 0.00062 % | 5 s                 | 0.5 %                          | 4.9 %  | 22.6 % |
+| 10,000  | 7                                                    | 0.78 %                               | 0.00086 % | 7 s                 | 0.7 %                          | 6.8 %  | 30.2 % |
+| 100,000 | 9                                                    | 1.00 %                               | 0.00111 % | 9 s                 | 0.9 %                          | 8.6 %  | 37.0 % |
+
+ASSUMED: a batcher stays as long as anybody (30 minutes), a second one takes over after 2 s of silence, each level renews its picture every 1 s. A dot not renewed keeps its last picture; nothing goes dark. Two batchers of one part both send: a viewer takes either. The loss columns are for a stream passed down level by level with no repair.
+
+### T10. 100,000 people: what grows with the room
+
+| what one device pays                       | ONE            | CHOSEN         | CELLS                                  |
+|--------------------------------------------|----------------|----------------|----------------------------------------|
+| members a device must know                 | 100,000        | 100,000        | 16 and at most 32 batchers on its path |
+| key tree it holds                          | 765.0 MB       | 765.0 MB       | 122 KB                                 |
+| dots of everyone                           | 74.2 Mbit/s    | 74.2 Mbit/s    | one picture                            |
+| signatures to check for the dots, a second | 20,000         | 20,000         | 15                                     |
+| bindings it is sent                        | 283.4 Mbit/s   | those it takes | those it takes                         |
+| members who re-key when one leaves         | 100,000        | 100,000        | 16                                     |
+| who vouches for a dot                      | its own sender | its own sender | the batchers on its path               |
+
+The last row is the price: a batched picture is the word of the members who made it, not of the people in it. A person's own stream, taken in full, is signed by that person as today.
+
+### T11. One stream that everybody watches
+
+| listeners a relay | people  | hops | within the code's 3 hops | members who relay | each relay sends | lost at 0.1 % a hop | at 1 % |
+|-------------------|---------|------|--------------------------|-------------------|------------------|---------------------|--------|
+| 4                 | 1,000   | 5    | no (84 at most)          | 24.9 %            | 2.9 Mbit/s       | 0.5 %               | 4.9 %  |
+| 4                 | 10,000  | 7    | no (84 at most)          | 25.0 %            | 2.9 Mbit/s       | 0.7 %               | 6.8 %  |
+| 4                 | 100,000 | 9    | no (84 at most)          | 25.0 %            | 2.9 Mbit/s       | 0.9 %               | 8.6 %  |
+| 8                 | 1,000   | 4    | no (584 at most)         | 12.4 %            | 5.8 Mbit/s       | 0.4 %               | 3.9 %  |
+| 8                 | 10,000  | 5    | no (584 at most)         | 12.5 %            | 5.8 Mbit/s       | 0.5 %               | 4.9 %  |
+| 8                 | 100,000 | 6    | no (584 at most)         | 12.5 %            | 5.8 Mbit/s       | 0.6 %               | 5.9 %  |
+| 15                | 1,000   | 3    | yes                      | 6.6 %             | 10.9 Mbit/s      | 0.3 %               | 3.0 %  |
+| 15                | 10,000  | 4    | no (3,615 at most)       | 6.7 %             | 10.9 Mbit/s      | 0.4 %               | 3.9 %  |
+| 15                | 100,000 | 5    | no (3,615 at most)       | 6.7 %             | 10.9 Mbit/s      | 0.5 %               | 4.9 %  |
+
+The code allows 15 listeners a relay and 3 hops. Loss is without repair.
+
+### T12. The room's whole upload: pictures each viewer can be sent
+
+| fast members | each can send | pictures a viewer, MTU 500 | on direct links | asked, 6 in full and the room: 7 pictures | asked, the 6 batched into one: 2 pictures |
+|--------------|---------------|----------------------------|-----------------|-------------------------------------------|-------------------------------------------|
+| 10 %         | 10 Mbit/s     | 0.9                        | 1.1             | 7.8                                       | 2.2                                       |
+| 10 %         | 20 Mbit/s     | 1.8                        | 2.2             | 3.9                                       | 1.1                                       |
+| 10 %         | 50 Mbit/s     | 4.5                        | 5.5             | 1.6                                       | 0.4                                       |
+| 20 %         | 10 Mbit/s     | 1.8                        | 2.2             | 3.9                                       | 1.1                                       |
+| 20 %         | 20 Mbit/s     | 3.6                        | 4.4             | 1.9                                       | 0.6                                       |
+| 20 %         | 50 Mbit/s     | 9.0                        | 11.1            | 0.8                                       | 0.2                                       |
+| 33 %         | 10 Mbit/s     | 3.0                        | 3.7             | 2.3                                       | 0.7                                       |
+| 33 %         | 20 Mbit/s     | 6.0                        | 7.4             | 1.2                                       | 0.3                                       |
+| 33 %         | 50 Mbit/s     | 15.0                       | 18.4            | 0.5                                       | 0.1                                       |
+
+Every picture a viewer takes, some member sends. Only fast members relay, and a relay promises 65 % of its line. The last two columns are what is asked as a multiple of what the room can send: above 1 it cannot be done, whatever the tree.
+
+### T13. Six people for one viewer
+
+| what is sent                                  | streams | media      | on the wire | checks/s | bindings to hold | who signs a person's picture | fits cellular | fits wifi |
+|-----------------------------------------------|---------|------------|-------------|----------|------------------|------------------------------|---------------|-----------|
+| six pictures as sent today                    | 6       | 3.0 Mbit/s | 4.3 Mbit/s  | 90       | 21 KB            | its own sender               | no            | yes       |
+| six small layers, each from its own sender    | 6       | 300 kbit/s | 622 kbit/s  | 90       | 21 KB            | its own sender               | no            | yes       |
+| one batched picture at six small layers' rate | 1       | 300 kbit/s | 438 kbit/s  | 15       | 4 KB             | the batcher                  | yes           | yes       |
+| one batched picture at a full picture's rate  | 1       | 500 kbit/s | 724 kbit/s  | 15       | 4 KB             | the batcher                  | no            | yes       |
+
+A small layer needs the sender to make one; a batched picture needs a fast member who takes the six in full. The lines are the Constitution's model's (T1), and the sound is not counted.

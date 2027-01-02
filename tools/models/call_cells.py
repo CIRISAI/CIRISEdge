@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""CIRISEdge calls beyond one room: a deterministic model of rooms nested in rooms.
+
+Run with ``python3 -I tools/models/call_cells.py``. Standard library only; no
+network, no cargo, no files written, no random draws: every placement is a
+SHA-256 of a counter, so two runs print the same bytes.
+
+The document that reads these tables is ``FSD/CALL_CELLS_MODEL.md``. Each
+constant is copied from the code or from the Constitution, with its source
+beside it; a figure that is neither is marked ASSUMED.
+
+The question. A call is to hold 100,000 people: each shown as a dot, and any
+subset a viewer chooses shown in full. Which structure keeps every cost that
+one device pays independent of the number of people, when the only thing all
+devices share is what the kernel gives them identically, the room's member list?
+
+Three structures are compared:
+
+  ONE    one room, every member takes every sender (the shape the code has
+         today, with its limits lifted).
+  CHOSEN one room, a viewer takes the senders it chooses (CC 5.3.3.9 as
+         written), each sender's presence its own signed stream.
+  CELLS  rooms nested in rooms. The member list is cut into cells of at most
+         CAP members by the leading digits of a hash of each member's id; a
+         cell with a fast member sends one batched picture of its members
+         upward; cells group in fours or nines, so that a picture of pictures
+         has the shape of one picture, and so on to the root.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+from bisect import bisect_left
+
+# --------------------------------------------------------------------------
+# Given: the chunk and the link (edge next/48)
+# --------------------------------------------------------------------------
+HEADER_LEN = 52                 # src/call/wire.rs HEADER_LEN
+TAG_LEN = 16                    # src/call/wire.rs TAG_LEN
+TRAILER_LEN = 72                # src/call/wire.rs TRAILER_LEN (source_ms 8 + Ed25519 signature 64)
+CHUNK_OVERHEAD = HEADER_LEN + 2 * TAG_LEN + TRAILER_LEN   # src/call/wire.rs CHUNK_OVERHEAD = 156
+BASE_FRAME_BUDGET = 401 - CHUNK_OVERHEAD                  # src/call/wire.rs BASE_FRAME_BUDGET = 245
+LINK_SEAL = 26                  # src/mesh/shape/mod.rs SEAL_OVERHEAD (the per-frame link seal)
+RNS_FIXED = 1 + 19 + 48         # src/mesh/rns.rs link_mdu_of: IFAC 1, header 19, token 48
+RNS_BLOCK = 16                  # src/mesh/rns.rs link_mdu_of: padded to 16, one byte of padding at least
+IP_UDP = 28                     # IPv4 20 + UDP 8
+BASE_DATAGRAM = 401             # src/call/wire.rs BASE_CHUNK_PLAINTEXT: what the datagram lane carries at MTU 500
+DIRECT_DATAGRAM = 1_297         # the same at MTU 1,400 (src/mesh/rns.rs DIRECT_LINK_MTU): 1,327 less the seal and 4
+PART_OVERHEAD = 15              # src/call/parts.rs PART_OVERHEAD, the first sending (4 fewer than a repeat)
+LARGE_FRAME_BUDGET = 8 * 1024   # src/call/wire.rs LARGE_FRAME_BUDGET: one chunk, one signature
+
+# Given: presence (CIRISConstitution rc26, CC 5.3.3.3 and CC 5.3.3.9)
+PRESENCE_FRAME = 176            # CC 5.3.3.3: 48 bytes of palette + 128 of pixels, 16 x 16 in 16 colours
+PRESENCE_PIXELS = 16 * 16
+PRESENCE_MIN_EVERY_S = 5        # CC 5.3.3.9: a frame at least once every 5 seconds
+PRESENCE_MAX_PER_10S = 20       # CC 5.3.3.9: at most 20 in any 10 seconds (and 5 in any 1 second)
+
+# Given: the call's control plane and limits (edge next/48)
+BINDING_BYTES = 3_373 + 170     # CC 5.3.3.5: composite signature 3,373 + the body (ids, codec map, nonce)
+BINDING_EVERY_S = 10            # src/call/auth.rs BINDING_REANNOUNCE_MS
+OFFER_BYTES = 64 + 120          # src/call/tree/room.rs: OFFER body 64 + seal and headers, no ancestors
+OFFER_EVERY_S = 1               # src/call/tree/room.rs OFFER_EVERY_MS
+MAX_ATTENDEES = 16              # src/call/core.rs MAX_ATTENDEES
+MAX_CHILDREN = 15               # src/call/recv.rs MAX_CHILDREN
+MAX_DEPTH = 3                   # src/call/tree/mod.rs TreeConfig::max_depth
+COMMIT_FRACTION_PM = 650        # src/call/tree/mod.rs commit_fraction: the share of a line a relay promises
+MLS_SPACING_S = 2               # src/mesh/wire/mls.rs MLS_CALL_SPACING_MS
+SNAPSHOT_FIELD_MAX = 1 << 26    # src/rooms/mls/group.rs MAX_SNAPSHOT_FIELD (64 MiB)
+
+# Given: the group key (suite 0x004D; sizes computed from the primitives, not measured)
+XWING_PK = 1_216                # X-Wing public key
+LEAF_BYTES = 6_400              # leaf: X-Wing key 1,216 + a vouch statement of about 5 KB (src/rooms/mls/leaf.rs)
+PARENT_BYTES = 1_250            # a parent node of the ratchet tree
+PATH_LEVEL_BYTES = XWING_PK + 1_170   # one level of a Commit's path: a key + one HPKE ciphertext
+
+# Given: media rates
+PICTURE_BPS = 500_000           # CIRISEdge#1322: 640 x 360 at 15 pictures a second, measured on desktop apps
+PICTURE_W, PICTURE_H = 640, 360
+PICTURE_FPS = 15
+AUDIO_BPS = 24_000              # FSD/CIRIS_MESH.md section 2.1 (Opus)
+
+# Given by the Constitution's own model (formal/alm/alm_model.py): three lines, in bytes a second
+LINES = (("cellular", 62_500), ("wifi", 625_000), ("home", 2_500_000))
+MODEL_FLOOR_BPS = 32            # formal/alm: "colour and a blink at 1 fps"
+
+# ASSUMED
+STAY_S = 1_800                  # ASSUMED: a member stays half an hour
+VERIFY_US = 150                 # ASSUMED: one Ed25519 check on a phone, microseconds (CEWP media.rs, FRONTIER)
+TAKEOVER_S = 2                  # ASSUMED: a standby takes a duty over after this silence (the tree's first retry)
+VIEW_EVERY_S = 1                # ASSUMED: a batched picture of batched pictures is renewed each second
+UPLINKS_MBPS = (10, 20, 50)     # ASSUMED: what a fast member can send
+
+ROOMS = (16, 100, 1_000, 10_000, 100_000)
+
+# How the list is cut: (name, digits of the hash count in this base, a cell holds at most, a level every so many digits)
+# A batch of 4 is two by two and of 9 three by three: a picture of such pictures has the shape of one.
+SHAPES = (
+    ("fours, cells of 4", 4, 4, 1),
+    ("fours, cells of 16", 4, 16, 1),
+    ("fours, cells of 16, levels of 16", 4, 16, 2),
+    ("nines, cells of 9", 9, 9, 1),
+    ("nines, cells of 16", 9, 16, 1),
+    ("halves, cells of 16, levels of 4", 2, 16, 2),
+)
+MAIN = SHAPES[1]                # the tables that do not sweep the shape count this one
+
+
+def on_air(plaintext: int) -> int:
+    """Bytes of one datagram on the wire for `plaintext` bytes handed to the link."""
+    return RNS_FIXED + RNS_BLOCK * math.ceil((plaintext + 1) / RNS_BLOCK) + IP_UDP
+
+
+def chunk_on_air(media: int) -> int:
+    return on_air(media + CHUNK_OVERHEAD + LINK_SEAL)
+
+
+def parts_on_air(media: int, datagram: int) -> int:
+    """Bytes on the wire of one chunk of `media` bytes divided for a link whose datagrams carry `datagram`."""
+    whole = media + CHUNK_OVERHEAD
+    each = datagram - PART_OVERHEAD
+    full, rest = divmod(whole, each)
+    total = full * on_air(datagram + LINK_SEAL)
+    if rest:
+        total += on_air(rest + PART_OVERHEAD + LINK_SEAL)
+    return total
+
+
+# How a picture travels: (name, bits a second on the wire, signatures a second)
+def picture_modes() -> list[tuple[str, float, float]]:
+    per_s = PICTURE_BPS / 8
+    frame = per_s / PICTURE_FPS
+    assert frame <= LARGE_FRAME_BUDGET
+    old = per_s / BASE_FRAME_BUDGET
+    return [
+        ("with a node up to 47.8.0 in the call: 245 bytes a chunk", old * chunk_on_air(BASE_FRAME_BUDGET) * 8, old),
+        ("a picture a chunk, divided for a link at MTU 500", PICTURE_FPS * parts_on_air(int(frame), BASE_DATAGRAM) * 8,
+         PICTURE_FPS),
+        ("a picture a chunk, divided for a direct link at MTU 1,400",
+         PICTURE_FPS * parts_on_air(int(frame), DIRECT_DATAGRAM) * 8, PICTURE_FPS),
+    ]
+
+
+PIC_WIRE_BPS = picture_modes()[1][1]    # the tables count a call of current nodes on the smallest link
+PIC_CHECKS = picture_modes()[1][2]
+
+
+def fmt_rate(bps: float) -> str:
+    if bps >= 1e9:
+        return f"{bps / 1e9:,.1f} Gbit/s"
+    if bps >= 1e6:
+        return f"{bps / 1e6:,.1f} Mbit/s"
+    return f"{bps / 1e3:,.0f} kbit/s"
+
+
+def fmt_bytes(b: float) -> str:
+    if b >= 1e9:
+        return f"{b / 1e9:,.1f} GB"
+    if b >= 1e6:
+        return f"{b / 1e6:,.1f} MB"
+    if b >= 1e3:
+        return f"{b / 1e3:,.0f} KB"
+    return f"{b:,.0f} B"
+
+
+def table(title: str, head: list[str], rows: list[list[str]], note: str = "") -> None:
+    print(f"\n### {title}\n")
+    width = [max(len(head[i]), *(len(r[i]) for r in rows)) for i in range(len(head))]
+    print("| " + " | ".join(h.ljust(width[i]) for i, h in enumerate(head)) + " |")
+    print("|" + "|".join("-" * (w + 2) for w in width) + "|")
+    for r in rows:
+        print("| " + " | ".join(c.ljust(width[i]) for i, c in enumerate(r)) + " |")
+    if note:
+        print("\n" + note)
+
+
+def t0() -> None:
+    rows = [[n, fmt_rate(b), f"{b / PICTURE_BPS:.2f}", f"{c:,.0f}"] for n, b, c in picture_modes()]
+    table(
+        f"T0. One picture of {fmt_rate(PICTURE_BPS)} on the wire",
+        ["how it travels", "on the wire", "times the media", "signatures a second"],
+        rows,
+        "The tables below count the middle row.",
+    )
+
+
+# --------------------------------------------------------------------------
+# T1: one presence frame, and how many senders a line takes
+# --------------------------------------------------------------------------
+def t1() -> None:
+    frame = chunk_on_air(PRESENCE_FRAME)
+    floor = frame / PRESENCE_MIN_EVERY_S
+    top = frame * PRESENCE_MAX_PER_10S / 10
+    rows = [
+        ["the Constitution's model", f"{MODEL_FLOOR_BPS}", *(f"{b // MODEL_FLOOR_BPS:,}" for _, b in LINES)],
+        ["the frame alone, 1 in 5 s", f"{PRESENCE_FRAME / PRESENCE_MIN_EVERY_S:.1f}",
+         *(f"{int(b / (PRESENCE_FRAME / PRESENCE_MIN_EVERY_S)):,}" for _, b in LINES)],
+        ["on the wire, 1 in 5 s", f"{floor:.1f}", *(f"{int(b / floor):,}" for _, b in LINES)],
+        ["on the wire, 2 a second", f"{top:.1f}", *(f"{int(b / top):,}" for _, b in LINES)],
+    ]
+    table(
+        "T1. One sender's presence, and the senders a line takes",
+        ["rate counted", "bytes/s a sender", *(f"{n} ({fmt_rate(b * 8)})" for n, b in LINES)],
+        rows,
+        f"One frame is {PRESENCE_FRAME} bytes of picture in a chunk of {PRESENCE_FRAME + CHUNK_OVERHEAD}, "
+        f"{frame} bytes on the wire: {frame / PRESENCE_FRAME:.1f} times the picture. "
+        "Every frame is one signature to check.",
+    )
+
+
+# --------------------------------------------------------------------------
+# T2: one room of N, what one member pays
+# --------------------------------------------------------------------------
+def tree_bytes(n: int) -> int:
+    return n * (LEAF_BYTES + PARENT_BYTES)
+
+
+def commit_bytes(n: int) -> int:
+    return math.ceil(math.log2(max(n, 2))) * PATH_LEVEL_BYTES + LEAF_BYTES + PARENT_BYTES + 12_000
+
+
+def t2() -> None:
+    frame = chunk_on_air(PRESENCE_FRAME)
+    rows = []
+    for n in ROOMS:
+        others = n - 1
+        dots_bps = others * frame / PRESENCE_MIN_EVERY_S * 8
+        checks = others / PRESENCE_MIN_EVERY_S
+        bind_bps = others * BINDING_BYTES / BINDING_EVERY_S * 8
+        offer_bps = others * OFFER_BYTES / OFFER_EVERY_S * 8
+        rows.append([
+            f"{n:,}",
+            fmt_rate(dots_bps),
+            f"{checks:,.0f}",
+            fmt_rate(bind_bps),
+            fmt_rate(offer_bps),
+            fmt_bytes(tree_bytes(n)),
+            fmt_bytes(commit_bytes(n)),
+        ])
+    table(
+        "T2. One room: what one member takes in, with every other member sending presence only",
+        ["people", "dots, 1 in 5 s", "checks/s", "bindings, each 10 s", "offers, each 1 s", "key tree held = Welcome",
+         "one Commit"],
+        rows,
+        "Dots: each sender's own signed presence stream at the slowest allowed rate. Bindings and offers: as the "
+        "code sends them today, to every linked member, whether or not the stream is taken. "
+        f"The key tree is stored about 3.6 times larger than this, and a stored field over "
+        f"{SNAPSHOT_FIELD_MAX >> 20} MiB is not restored after a restart: that is passed near "
+        f"{int(SNAPSHOT_FIELD_MAX / 3.6 / (LEAF_BYTES + PARENT_BYTES)):,} people.",
+    )
+
+
+# --------------------------------------------------------------------------
+# The cells: a canonical cut of the member list
+# --------------------------------------------------------------------------
+def h64(label: bytes, i: int) -> int:
+    return int.from_bytes(hashlib.sha256(label + i.to_bytes(8, "big")).digest()[:8], "big")
+
+
+class Cut:
+    """The member list of `n` people cut into cells of at most `cap`.
+
+    A member's place is the first 64 bits of a hash of its id, read as digits in base `base`. A cell is a run
+    of leading digits under which at most `cap` members sit while more than `cap` sit under the run one digit
+    shorter. The cut is a function of the set alone: whatever the order in which people came, the same cells.
+    Every `skip` digits above the cells is a level that batches what is below it: at most base ** skip parts.
+    """
+
+    def __init__(self, n: int, base: int, cap: int, skip: int) -> None:
+        self.n, self.base, self.cap, self.skip = n, base, cap, skip
+        self.ids = sorted(h64(b"member", i) for i in range(n))
+        self.cells: list[tuple[tuple[int, ...], int, int]] = []    # (digits, lo, hi): indexes into ids
+        self._cut((), 0, 1 << 64, 0, n)
+        # level depth -> part (its digits) -> the cells below it as (digits of the cell, size)
+        self.levels: dict[int, dict[tuple[int, ...], list[tuple[int, int]]]] = {}
+        for path, lo, hi in self.cells:
+            d = self.first_level(len(path))
+            while d >= 0:
+                self.levels.setdefault(d, {}).setdefault(path[:d], []).append((len(path), hi - lo))
+                d -= skip
+
+    def first_level(self, depth: int) -> int:
+        return ((depth - 1) // self.skip) * self.skip if depth > 0 else 0
+
+    def _cut(self, path: tuple[int, ...], a: int, b: int, lo: int, hi: int) -> None:
+        if hi == lo:
+            return
+        if hi - lo <= self.cap:
+            self.cells.append((path, lo, hi))
+            return
+        at = lo
+        for i in range(self.base):
+            end = a + (b - a) * (i + 1) // self.base
+            nxt = bisect_left(self.ids, end, at, hi) if i + 1 < self.base else hi
+            self._cut(path + (i,), a + (b - a) * i // self.base, end, at, nxt)
+            at = nxt
+
+    def sizes(self) -> list[int]:
+        return [hi - lo for _, lo, hi in self.cells]
+
+    def parts_in(self) -> int:
+        return self.base ** self.skip
+
+
+def cut_of(cuts: dict, n: int, shape: tuple) -> Cut:
+    key = (n, shape[0])
+    if key not in cuts:
+        cuts[key] = Cut(n, shape[1], shape[2], shape[3])
+    return cuts[key]
+
+
+def t3(cuts: dict) -> None:
+    rows = []
+    for n, shape in [(n, MAIN) for n in ROOMS] + [(100_000, sh) for sh in SHAPES if sh is not MAIN]:
+        c = cut_of(cuts, n, shape)
+        s = c.sizes()
+        small = sum(x for x in s if x <= 2)
+        rows.append([
+            f"{n:,}", shape[0], f"{len(s):,}", f"{sum(s) / len(s):.1f}", f"{min(s)}", f"{max(s)}",
+            f"{100 * small / n:.1f} %", f"{len(c.levels)}", f"{c.parts_in()}",
+        ])
+    table(
+        "T3. The member list cut into cells",
+        ["people", "shape", "cells", "mean size", "least", "most", "people in a cell of 1 or 2",
+         "levels above the cells", "parts a level batches at most"],
+        rows,
+        "Computed by placing every member; no average is assumed. \"Halves\" cuts a cell in two and is there to "
+        "compare: it fills cells better, and its cells are half tiles.",
+    )
+
+
+def t4(cuts: dict) -> None:
+    pixels = PICTURE_W * PICTURE_H
+    for shape in (MAIN, SHAPES[3]):
+        c = cut_of(cuts, 100_000, shape)
+        rows = []
+        for d in sorted(c.levels, reverse=True):
+            parts = c.levels[d]
+            people = [sum(size for _, size in v) for v in parts.values()]
+            # a person's place: the cell's place in the part, divided among `cap` places
+            worst = max(c.base ** (depth - d) * c.cap for v in parts.values() for depth, _ in v)
+            usual = sorted(c.base ** (depth - d) * c.cap for v in parts.values() for depth, _ in v)
+            usual = usual[len(usual) // 2]
+            side = math.sqrt(pixels / usual)
+            shows = ("a tile" if side >= 100 else "a thumbnail" if side >= 24 else
+                     "the size of a presence frame" if side >= 12 else "a few pixels" if side >= 2 else "a dot")
+            rows.append([
+                f"{d}", f"{len(parts):,}", f"{sum(people) / len(people):,.0f}", f"{max(people):,}",
+                f"{usual:,}", f"{pixels / usual:,.1f} ({side:.0f} a side)", shows, f"{pixels / worst:,.1f}",
+            ])
+        table(
+            f"T4. The batched pictures of 100,000 people: {shape[0]}",
+            ["level (digits)", "pictures at it", "people in one, mean", "most", "places in the picture, usual",
+             "pixels a place in 640 x 360", "a person is", "pixels a place, the deepest cell"],
+            rows,
+            "Each level's picture is made from the parts below it, each part in its own place, so a cell's place in "
+            "every picture is fixed by the leading digits of its members' hashes, and people who come and go inside a "
+            "cell move nothing outside it. A cell counts as its cap in places, used or not; how they are arranged "
+            "is the composer's. One picture at any level costs its taker one picture's rate, whatever the number "
+            "of people in it.",
+        )
+
+
+# --------------------------------------------------------------------------
+# T5: what one viewer pays, the three structures
+# --------------------------------------------------------------------------
+def frames_for_dots(c: Cut) -> int:
+    """Batched presence frames that show everybody with a pixel or more each: the shallowest level where each
+    picture holds at most as many people as a frame has pixels, or the cells themselves."""
+    for d in sorted(c.levels):
+        people = [sum(size for _, size in v) for v in c.levels[d].values()]
+        if max(people) <= PRESENCE_PIXELS:
+            return len(people)
+    return len(c.cells)
+
+
+def t5(cuts: dict) -> None:
+    frame = chunk_on_air(PRESENCE_FRAME)
+    dot_bps = frame / PRESENCE_MIN_EVERY_S * 8
+    focus = 6
+    rows = []
+    for n in ROOMS:
+        others = n - 1
+        seen = min(others, focus)
+        rest = others - seen
+        one = others * PIC_WIRE_BPS
+        chosen = seen * PIC_WIRE_BPS + rest * dot_bps
+        chosen_checks = seen * PIC_CHECKS + rest / PRESENCE_MIN_EVERY_S
+        c = cut_of(cuts, n, MAIN)
+        room = 1 if rest else 0
+        as_picture = (seen + room) * PIC_WIRE_BPS
+        frames = frames_for_dots(c) if rest else 0
+        as_frames = seen * PIC_WIRE_BPS + frames * dot_bps
+        rows.append([
+            f"{n:,}", fmt_rate(one), fmt_rate(chosen), f"{chosen_checks:,.0f}",
+            fmt_rate(as_picture), f"{(seen + room) * PIC_CHECKS:,.0f}",
+            fmt_rate(as_frames), f"{frames:,}", f"{seen * PIC_CHECKS + frames / PRESENCE_MIN_EVERY_S:,.0f}",
+        ])
+    cross = next(n for n in range(8, 10**6) if (n - 1 - focus) * dot_bps > PIC_WIRE_BPS)
+    table(
+        f"T5. What one viewer takes in: {focus} people in full and everyone else as dots",
+        ["people", "ONE", "CHOSEN", "checks/s", "CELLS, the room as one picture", "checks/s",
+         "CELLS, the room as batched frames", "frames", "checks/s"],
+        rows,
+        f"A picture is {fmt_rate(PIC_WIRE_BPS)} on the wire (T0). CHOSEN: every other sender's own presence "
+        f"stream at 1 frame in {PRESENCE_MIN_EVERY_S} s. The room as one picture: the batched picture of the top "
+        "level, at a full picture's rate. The room as batched frames: presence frames made by batchers, each "
+        f"holding at most {PRESENCE_PIXELS} people, at the same slowest rate. "
+        f"Own presence streams cost less than one batched picture up to {cross:,} people; batched frames cost less "
+        f"than own streams from the first level on. While a viewer zooms in it takes one picture more. "
+        f"The sound of the {focus} is {fmt_rate(focus * AUDIO_BPS)} more in every column.",
+    )
+
+
+# --------------------------------------------------------------------------
+# T6: who can batch
+# --------------------------------------------------------------------------
+def fast_flags(n: int, share_pm: int) -> list[bool]:
+    limit = (1 << 64) * share_pm // 1000
+    return [h64(b"fast", i) < limit for i in range(n)]
+
+
+FAST_SHARES = (100, 200, 333, 500)
+
+
+def t6(cuts: dict) -> None:
+    n = 100_000
+    order = sorted(range(n), key=lambda i: h64(b"member", i))
+    rows = []
+    for shape in SHAPES:
+        c = cut_of(cuts, n, shape)
+        for share_pm in FAST_SHARES:
+            fast = fast_flags(n, share_pm)
+            none = one = people_none = 0
+            for _, lo, hi in c.cells:
+                k = sum(1 for j in range(lo, hi) if fast[order[j]])
+                if k == 0:
+                    none += 1
+                    people_none += hi - lo
+                elif k == 1:
+                    one += 1
+            rows.append([
+                shape[0], f"{share_pm / 10:.0f} %", f"{100 * none / len(c.cells):.1f} %",
+                f"{100 * people_none / n:.1f} %", f"{100 * (none + one) / len(c.cells):.1f} %",
+            ])
+    table(
+        "T6. Cells with nobody fast enough to batch, 100,000 people",
+        ["shape", "fast members", "cells with none", "people in them", "cells with fewer than two"],
+        rows,
+        "Whether a member is fast is drawn apart from its place, so a cell's luck is what the list gives. "
+        "A cell with none is taken in by the part above it (T7).",
+    )
+
+
+def duties(c: Cut, fast: list[bool], order: list[int], one_each: bool):
+    """Who batches. Returns (duties by member, people each cell batcher batches, most batched pictures a
+    level's batcher takes, number of duties, people of cells with nobody fast by how far up they were taken).
+
+    A cell's duty goes to the fast member of the cell ranking first under a hash of the cell and the member.
+    A cell with nobody fast is taken in by the part above it: by a fast member there who holds no duty, ranking
+    first under a hash of that cell; failing one, by a batcher there who then batches no more than
+    MAX_ATTENDEES people; failing that, it goes one part further up.
+    A level's duty goes, with `one_each`, to the fast member below that part who holds no duty yet and ranks
+    first under a hash of the part; where all hold one, and always without `one_each`, to the first-ranked of
+    the batchers below.
+    """
+    held: dict[int, int] = {}
+    load: dict[int, int] = {}
+    # part (its digits, a level) -> [batchers below, cells with nobody fast as (digits, size, parts gone up), fast and free]
+    groups: dict[tuple[int, ...], list] = {}
+    total = 0
+    for path, lo, hi in c.cells:
+        g = groups.setdefault(path[:c.first_level(len(path))], [[], [], []])
+        cands = [order[j] for j in range(lo, hi) if fast[order[j]]]
+        if cands:
+            key = b"cell" + bytes(path)
+            cands.sort(key=lambda m: h64(key, m))
+            b = cands[0]
+            held[b] = 1
+            load[b] = hi - lo
+            g[0].append(b)
+            g[2].extend(cands[1:])
+            total += 1
+        else:
+            g[1].append((path, hi - lo, 0))
+    worst = 0
+    taken_at = [0, 0, 0, 0]     # in its own part, one above, higher, nowhere
+    for d in sorted(c.levels, reverse=True):
+        for part in sorted(k for k in groups if len(k) == d):
+            below, lonely, free = groups[part]
+            up = groups.setdefault(part[:d - c.skip], [[], [], []]) if d else None
+            left = []
+            for path, size, hops in sorted(lonely):
+                key = b"take" + bytes(path)
+                if free:
+                    free.sort(key=lambda m: h64(key, m))
+                    b = free.pop(0)
+                    held[b] = 1
+                    load[b] = size
+                    below.append(b)
+                    total += 1
+                else:
+                    room = [m for m in below if load.get(m, 0) + size <= MAX_ATTENDEES]
+                    if not room:
+                        left.append((path, size, hops + 1))
+                        continue
+                    b = min(room, key=lambda m: h64(key, m))
+                    load[b] = load.get(b, 0) + size
+                taken_at[min(hops, 2)] += size
+            if up is not None:
+                up[1].extend(left)
+            else:
+                taken_at[3] += sum(size for _, size, _ in left)
+            if not below and not free:
+                continue
+            key = b"part" + bytes(part)
+            if one_each and free:
+                free.sort(key=lambda m: h64(key, m))
+                b = free.pop(0)
+            elif below:
+                b = min(below, key=lambda m: h64(key, m))
+            else:
+                free.sort(key=lambda m: h64(key, m))
+                b = free.pop(0)
+            held[b] = held.get(b, 0) + 1
+            total += 1
+            worst = max(worst, len(below))
+            if up is not None:
+                up[0].append(b)
+                up[2].extend(free)
+    return held, load, worst, total, taken_at
+
+
+def t7(cuts: dict) -> None:
+    n = 100_000
+    order = sorted(range(n), key=lambda i: h64(b"member", i))
+    rows = []
+    for shape in SHAPES:
+        c = cut_of(cuts, n, shape)
+        for share_pm in FAST_SHARES[:3]:
+            fast = fast_flags(n, share_pm)
+            n_fast = sum(fast)
+            naive, _, _, _, _ = duties(c, fast, order, one_each=False)
+            spread, load, worst, total, at = duties(c, fast, order, one_each=True)
+            loads = [v for v in load.values() if v]
+            rows.append([
+                shape[0], f"{share_pm / 10:.0f} %", f"{100 * total / n:.1f}", f"{total / n_fast:.2f}",
+                f"{max(naive.values())}", f"{max(spread.values())}",
+                f"{100 * at[0] / n:.1f} / {100 * at[1] / n:.1f} / {100 * at[2] / n:.2f} / {100 * at[3] / n:.2f} %",
+                f"{sum(loads) / len(loads):.1f} / {max(loads)}", f"{worst}",
+            ])
+    table(
+        "T7. The work of the fast members, 100,000 people",
+        ["shape", "fast members", "duties per 100 people", "duties per fast member", "most on one, leaders lead on",
+         "most on one, one each first",
+         "people of cells with nobody fast: taken in at their part / one above / higher / nowhere",
+         "people one member batches, mean / most", "most batched pictures a level's batcher takes"],
+        rows,
+        "A duty is one batched picture to make: of a cell, or of a level's part. \"Leaders lead on\": a level's duty "
+        "goes to one of the batchers below it, so the one at the top holds a duty at every level. \"One each "
+        "first\": it goes to a fast member below who holds none, while there is one. A cell with nobody fast is "
+        f"taken in by a fast member of the part above who holds no duty, or by a batcher there up to "
+        f"{MAX_ATTENDEES} people in all, or one part further up. Ranks are a hash of the part and the member, so "
+        f"every holder of the same list computes the same. A member who batches {MAX_ATTENDEES} people takes "
+        f"{fmt_rate((MAX_ATTENDEES - 1) * PIC_WIRE_BPS)} in, as pictures are sent today.",
+    )
+
+
+def t13() -> None:
+    """Six people for a viewer on a narrow line: six pictures, six small layers, or one batched picture."""
+    small = 50_000     # docs/FEDERATION_SCALING_MODEL.md: the base layer, about 50 kbit/s
+    def wire(bps: int, datagram: int) -> float:
+        return PICTURE_FPS * parts_on_air(int(bps / 8 / PICTURE_FPS), datagram) * 8
+    rows = []
+    for name, streams, bps in (
+        ("six pictures as sent today", 6, PICTURE_BPS),
+        ("six small layers, each from its own sender", 6, small),
+        ("one batched picture at six small layers' rate", 1, 6 * small),
+        ("one batched picture at a full picture's rate", 1, PICTURE_BPS),
+    ):
+        w = streams * wire(bps, BASE_DATAGRAM)
+        rows.append([
+            name, f"{streams}", fmt_rate(streams * bps), fmt_rate(w), f"{streams * PICTURE_FPS}",
+            fmt_bytes(streams * BINDING_BYTES), "its own sender" if streams == 6 else "the batcher",
+            *("yes" if w <= b * 8 else "no" for _, b in LINES[:2]),
+        ])
+    table(
+        "T13. Six people for one viewer",
+        ["what is sent", "streams", "media", "on the wire", "checks/s", "bindings to hold", "who signs a person's picture",
+         *(f"fits {n}" for n, _ in LINES[:2])],
+        rows,
+        "A small layer needs the sender to make one; a batched picture needs a fast member who takes the six in "
+        "full. The lines are the Constitution's model's (T1), and the sound is not counted.",
+    )
+
+
+# --------------------------------------------------------------------------
+# T8: one person comes or goes
+# --------------------------------------------------------------------------
+def t8(cuts: dict) -> None:
+    rows = []
+    for n in ROOMS:
+        events = 2 * n / STAY_S
+        # ONE: every member processes each Commit; Commits are spaced, so events gather
+        per_commit = max(1.0, events * MLS_SPACING_S)
+        one_commit = commit_bytes(n) + (per_commit - 1) * (LEAF_BYTES + PARENT_BYTES)
+        one_welcome = per_commit / 2 * tree_bytes(n)
+        one_rebind = (n - 1) * BINDING_BYTES / MLS_SPACING_S * 8 if events * MLS_SPACING_S >= 1 else \
+            (n - 1) * BINDING_BYTES * events * 8
+        c = cut_of(cuts, n, MAIN)
+        s = c.sizes()
+        mean = sum(s) / len(s)
+        cell_every = STAY_S / (2 * mean)
+        # a join splits a cell when it lands in a full one: everybody of that cell is in a new cell
+        moved = sum((float(c.base) ** -len(path)) * (hi - lo + 1) for path, lo, hi in c.cells if hi - lo == c.cap)
+        rows.append([
+            f"{n:,}", f"{events:,.2f}", f"{n:,}", fmt_bytes(one_commit), fmt_bytes(one_welcome), fmt_rate(one_rebind),
+            f"{mean:.1f}", f"{cell_every:,.0f} s", fmt_bytes(tree_bytes(c.cap)), f"{moved:.2f}",
+        ])
+    table(
+        "T8. People come and go: who has work to do",
+        ["people", "joins + leaves a second", "ONE: members who process each", "one Commit", "Welcomes a Commit",
+         "bindings re-sent, each member takes in", "CELLS: members who process each", "a cell changes every",
+         "a Welcome at most", "people whose cell changes per join"],
+        rows,
+        f"ASSUMED: a member stays {STAY_S // 60} minutes. In one room the joins of {MLS_SPACING_S} s go into one "
+        "Commit, every member moves to the new key, and every sender sends its binding again under it. In cells "
+        f"only the cell of the one who came or went does that ({MAIN[0]}).",
+    )
+
+
+# --------------------------------------------------------------------------
+# T9: a batcher goes, and how old a dot is
+# --------------------------------------------------------------------------
+def t9(cuts: dict) -> None:
+    rows = []
+    for n in (1_000, 10_000, 100_000):
+        c = cut_of(cuts, n, MAIN)
+        hops = len(c.levels) + 1
+        stale_one = hops * TAKEOVER_S / STAY_S
+        stale_two = hops * (TAKEOVER_S / STAY_S) ** 2
+        age = hops * VIEW_EVERY_S
+        rows.append([
+            f"{n:,}", f"{hops}", f"{100 * stale_one:.2f} %", f"{100 * stale_two:.5f} %", f"{age} s",
+            *(f"{100 * (1 - (1 - p) ** hops):.1f} %" for p in (0.001, 0.01, 0.05)),
+        ])
+    table(
+        "T9. A batcher leaves; the age of a dot; a stream carried down the same levels",
+        ["people", "batchers between a person and the whole-room picture", "dots not renewed, one batcher a part",
+         "with two", "oldest a dot can be", "lost end to end at 0.1 % a hop", "at 1 %", "at 5 %"],
+        rows,
+        f"ASSUMED: a batcher stays as long as anybody ({STAY_S // 60} minutes), a second one takes over after "
+        f"{TAKEOVER_S} s of silence, each level renews its picture every {VIEW_EVERY_S} s. A dot not renewed keeps "
+        "its last picture; nothing goes dark. Two batchers of one part both send: a viewer takes either. "
+        "The loss columns are for a stream passed down level by level with no repair.",
+    )
+
+
+def t10(cuts: dict) -> None:
+    """Which cost grows with the room, by structure."""
+    n = 100_000
+    c = cut_of(cuts, n, MAIN)
+    levels = len(c.levels)
+    frame = chunk_on_air(PRESENCE_FRAME)
+    rows = [
+        ["members a device must know", f"{n:,}", f"{n:,}", f"{c.cap} and at most {c.parts_in() * levels} batchers on its path"],
+        ["key tree it holds", fmt_bytes(tree_bytes(n)), fmt_bytes(tree_bytes(n)), fmt_bytes(tree_bytes(c.cap))],
+        ["dots of everyone", fmt_rate((n - 1) * frame / PRESENCE_MIN_EVERY_S * 8),
+         fmt_rate((n - 1) * frame / PRESENCE_MIN_EVERY_S * 8), "one picture"],
+        ["signatures to check for the dots, a second", f"{(n - 1) / PRESENCE_MIN_EVERY_S:,.0f}",
+         f"{(n - 1) / PRESENCE_MIN_EVERY_S:,.0f}", f"{PIC_CHECKS:,.0f}"],
+        ["bindings it is sent", fmt_rate((n - 1) * BINDING_BYTES / BINDING_EVERY_S * 8), "those it takes",
+         "those it takes"],
+        ["members who re-key when one leaves", f"{n:,}", f"{n:,}", f"{c.cap}"],
+        ["who vouches for a dot", "its own sender", "its own sender", "the batchers on its path"],
+    ]
+    table(
+        "T10. 100,000 people: what grows with the room",
+        ["what one device pays", "ONE", "CHOSEN", "CELLS"],
+        rows,
+        "The last row is the price: a batched picture is the word of the members who made it, not of the people in "
+        "it. A person's own stream, taken in full, is signed by that person as today.",
+    )
+
+
+def t11() -> None:
+    """One stream that everybody watches."""
+    rows = []
+    for k in (4, 8, MAX_CHILDREN):
+        reach3 = sum(k ** i for i in range(1, MAX_DEPTH + 1))
+        for n in (1_000, 10_000, 100_000):
+            depth = 1
+            while sum(k ** i for i in range(1, depth + 1)) < n - 1:
+                depth += 1
+            relays = math.ceil((n - 1 - k) / k) if n - 1 > k else 0
+            rows.append([
+                f"{k}", f"{n:,}", f"{depth}", "yes" if depth <= MAX_DEPTH else f"no ({reach3:,} at most)",
+                f"{100 * relays / n:.1f} %", fmt_rate(k * PIC_WIRE_BPS),
+                *(f"{100 * (1 - (1 - p) ** depth):.1f} %" for p in (0.001, 0.01)),
+            ])
+    table(
+        "T11. One stream that everybody watches",
+        ["listeners a relay", "people", "hops", f"within the code's {MAX_DEPTH} hops", "members who relay",
+         "each relay sends", "lost at 0.1 % a hop", "at 1 %"],
+        rows,
+        f"The code allows {MAX_CHILDREN} listeners a relay and {MAX_DEPTH} hops. Loss is without repair.",
+    )
+
+
+def t12() -> None:
+    """The room's whole upload: how many pictures each viewer can be sent."""
+    rows = []
+    for share_pm in (100, 200, 333):
+        for up in UPLINKS_MBPS:
+            supply = share_pm / 1000 * up * 1e6 * COMMIT_FRACTION_PM / 1000
+            rows.append([
+                f"{share_pm / 10:.0f} %", f"{up} Mbit/s", f"{supply / PIC_WIRE_BPS:.1f}",
+                f"{supply / picture_modes()[2][1]:.1f}", f"{7 * PIC_WIRE_BPS / supply:.1f}",
+                f"{2 * PIC_WIRE_BPS / supply:.1f}",
+            ])
+    table(
+        "T12. The room's whole upload: pictures each viewer can be sent",
+        ["fast members", "each can send", "pictures a viewer, MTU 500", "on direct links",
+         "asked, 6 in full and the room: 7 pictures", "asked, the 6 batched into one: 2 pictures"],
+        rows,
+        f"Every picture a viewer takes, some member sends. Only fast members relay, and a relay promises "
+        f"{COMMIT_FRACTION_PM / 10:.0f} % of its line. The last two columns are what is asked as a multiple of "
+        "what the room can send: above 1 it cannot be done, whatever the tree.",
+    )
+
+
+def self_check() -> None:
+    assert CHUNK_OVERHEAD == 156 and BASE_FRAME_BUDGET == 245
+    assert chunk_on_air(PRESENCE_FRAME) == 464, chunk_on_air(PRESENCE_FRAME)
+    # the Constitution's model, replayed: formal/alm ten_thousand_live_on_wifi and the two beside it
+    assert 625_000 // MODEL_FLOOR_BPS == 19_531 and 62_500 // MODEL_FLOOR_BPS == 1_953
+    # the cut is a function of the set: another order of arrival, the same cells
+    # the cut is a function of the set: take one member away and put it back, the same cells; and every cell
+    # holds at least one and at most the cap, and every member is in exactly one
+    for _, base, cap, skip in SHAPES:
+        a = Cut(2_000, base, cap, skip)
+        assert all(1 <= hi - lo <= cap for _, lo, hi in a.cells) and sum(a.sizes()) == 2_000
+        assert all(len(v) <= base ** skip for d in a.levels for v in [set(p[:d + skip] for p, _, _ in a.cells
+                   if p[:d] == part) for part in a.levels[d]])
+        b = Cut.__new__(Cut)
+        b.n, b.base, b.cap, b.skip, b.cells = 2_000, base, cap, skip, []
+        b.ids = sorted(reversed(a.ids))
+        b._cut((), 0, 1 << 64, 0, 2_000)
+        assert a.cells == b.cells
+
+
+def main() -> None:
+    self_check()
+    print("# Calls beyond one room: tables of tools/models/call_cells.py")
+    cuts: dict = {}
+    t0()
+    t1()
+    t2()
+    t3(cuts)
+    t4(cuts)
+    t5(cuts)
+    t6(cuts)
+    t7(cuts)
+    t8(cuts)
+    t9(cuts)
+    t10(cuts)
+    t11()
+    t12()
+    t13()
+
+
+if __name__ == "__main__":
+    main()
