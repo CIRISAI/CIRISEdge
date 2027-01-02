@@ -1196,6 +1196,7 @@ impl<P: PeerRef> Admission<P> {
             && !self.ledger.values().any(|c| c.role == Role::Primary)
         {
             self.commit(now_ms, req, log);
+            self.standbys_give_way(now_ms, log);
             return AdmitDecision::Admit { role: req.role };
         }
         let existing = self.ledger.get(&req.subscriber).map_or(0, |c| c.bps);
@@ -1300,8 +1301,50 @@ impl<P: PeerRef> Admission<P> {
         self.refuse(now_ms, req, RefuseReason::Capacity, rng, log)
     }
 
-    /// Subscribers displaced by forwarder preemption since the last call;
-    /// the caller sends each a [`super::ShedReason::Preempted`].
+    /// Row S3, where the line taught the ceiling: the primary that was let
+    /// in whatever the room takes the room of the standbys that no longer
+    /// fit, the last one let in first, at this request. A standby of a
+    /// picture of one layer is sent all of it and holds a copy's room, so
+    /// the two together were two copies on a line that carries one, and
+    /// stayed so until the far ends said it, a second and more. The standby
+    /// was then made a primary for nothing, for it held that room already.
+    ///
+    /// Only under a ceiling the line taught ([`Self::note_line_verdict`]),
+    /// which is a call of more than one cell: there the member that goes
+    /// takes the stream from the one that was let in. Elsewhere the next
+    /// verdict says who goes, as before.
+    #[allow(clippy::cast_precision_loss)] // bits/s, far below 2^52
+    fn standbys_give_way(&mut self, now_ms: u64, log: &mut DecisionLog) {
+        if !self.line_taught {
+            return;
+        }
+        while self.committed_bps() as f64 > self.hard_limit_bps() + 1.0 {
+            let last = self
+                .ledger
+                .iter()
+                .filter(|(_, c)| c.role == Role::Standby)
+                .max_by_key(|(_, c)| c.order)
+                .map(|(p, _)| p.clone());
+            let Some(v) = last else {
+                return;
+            };
+            self.ledger.remove(&v);
+            self.shed_at.insert(v.clone(), now_ms);
+            log.record(
+                now_ms,
+                &self.me,
+                DecisionKind::Shed,
+                Some(&v),
+                1,
+                "a primary took its room",
+            );
+            self.preempted.push(v);
+        }
+    }
+
+    /// Subscribers displaced by forwarder preemption, or by a primary a
+    /// publisher without one let in ([`Self::standbys_give_way`]), since the
+    /// last call; the caller sends each a [`super::ShedReason::Preempted`].
     pub fn take_preempted(&mut self) -> Vec<P> {
         std::mem::take(&mut self.preempted)
     }
@@ -1881,6 +1924,82 @@ mod tests {
         a.set_uplink_drained(t, true);
         let _ = a.on_egress_window(t, &window(bps, false), &mut log);
         assert_eq!(a.ceiling_bps(), None, "stale at {t}");
+    }
+
+    /// A publisher whose line taught it one copy, left by its one child, and
+    /// holding member 3 as a standby: of a picture of one layer and no sound
+    /// a standby is sent all, and is priced so. `line`: whether the line
+    /// taught the ceiling, or the uplink's own meter did.
+    #[allow(clippy::cast_precision_loss)]
+    fn publisher_of_a_standby(line: bool) -> (Admission<u32>, DecisionLog, SplitMix64) {
+        let (mut a, mut log, cfg) = publisher_of_two();
+        a.set_role_costs(cfg.stream_bps, cfg.stream_bps);
+        if line {
+            a.note_line_verdict();
+        }
+        let one = window(cfg.stream_bps as f64, true);
+        assert_eq!(a.on_egress_window(1_000, &one, &mut log), vec![2]);
+        assert!(a.release(&1), "the child that was kept is gone");
+        let mut rng = SplitMix64(1);
+        let standby = a.request(2_000, &forwarder(3, Role::Standby), &mut rng, &mut log);
+        assert!(matches!(standby, AdmitDecision::Admit { .. }), "it fits");
+        (a, log, rng)
+    }
+
+    fn forwarder(s: u32, role: Role) -> SubscribeRequest<u32> {
+        SubscribeRequest {
+            forward_capable: true,
+            ..req(s, role)
+        }
+    }
+
+    /// **A primary that a publisher lets in because it has none takes the
+    /// room of a standby that no longer fits.** The line taught the
+    /// publisher one copy. Its one child is gone, member 3 holds a standby
+    /// that is sent the whole picture, and member 4 asks for the stream. A
+    /// publisher without a primary child lets one in whatever its room says
+    /// (row S3), so 4 is let in: the standby goes at that request, and 3,
+    /// which asks to be made the primary at the same tick, is told that
+    /// there is no room.
+    ///
+    /// Would catch: a phone that sent two copies where its line carries one,
+    /// for the second and a half it took the far ends to say so. Its one
+    /// relay had stopped; a member took a standby on the phone, another
+    /// joined as primary a tick later and was let in on row S3, and the
+    /// standby was then made a primary at no cost, for it held a copy's room
+    /// already. Two seconds after the second in which the phone let somebody
+    /// in again 72 of 100 viewers were handed a picture, where 95 are when
+    /// one is let in (CIRISEdge#1332, the run that stops the relay at the
+    /// twentieth second).
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_primary_let_in_at_a_line_taught_ceiling_takes_the_room_of_a_standby() {
+        let (mut a, mut log, mut rng) = publisher_of_a_standby(true);
+        let joined = a.request(2_250, &forwarder(4, Role::Primary), &mut rng, &mut log);
+        assert!(matches!(joined, AdmitDecision::Admit { .. }), "{joined:?}");
+        assert_eq!(a.take_preempted(), vec![3], "the standby goes");
+        let promoted = a.request(2_250, &forwarder(3, Role::Primary), &mut rng, &mut log);
+        let capacity = RefuseReason::Capacity;
+        assert!(
+            matches!(promoted, AdmitDecision::Refuse { reason, .. } if reason == capacity),
+            "{promoted:?}"
+        );
+        assert_eq!(a.role_of(&4), Some(Role::Primary));
+        assert_eq!(a.role_of(&3), None);
+        assert!(a.committed_bps() as f64 <= a.hard_limit_bps() + 1.0);
+    }
+
+    /// Where the uplink's own meter taught the ceiling, as in a call of one
+    /// cell, a primary let in on row S3 displaces nobody: the next verdict
+    /// says who goes, as before. There a member that is given up has nobody
+    /// else to take the stream from.
+    #[test]
+    fn a_primary_let_in_at_a_ceiling_the_meter_taught_displaces_nobody() {
+        let (mut a, mut log, mut rng) = publisher_of_a_standby(false);
+        let joined = a.request(2_250, &forwarder(4, Role::Primary), &mut rng, &mut log);
+        assert!(matches!(joined, AdmitDecision::Admit { .. }), "{joined:?}");
+        assert!(a.take_preempted().is_empty());
+        assert_eq!(a.role_of(&3), Some(Role::Standby));
     }
 
     /// Row ProbeAfterDrain — a congestion-taught ceiling re-opens by probing
