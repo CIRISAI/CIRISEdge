@@ -1599,6 +1599,12 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     };
     let line_bps = 1_000 * from_env("LINE", LINE_BPS / 1_000);
     let largest = from_env("PICTURE", BEST);
+    // `STOP=12`: at that second the member the phone sends the most to is
+    // taken off the network as a power cut does, with its links up. Another
+    // measurement: for how many seconds the viewers are without a picture
+    // (CIRISEdge#1332). The member that stopped is not counted as a viewer.
+    let stop_at = u32::try_from(from_env("STOP", u64::MAX)).ok();
+    let mut stopped: Option<usize> = None;
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
         let model = crate::mesh::link::mem::DatagramModel {
@@ -1701,11 +1707,21 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         "alm_line_bound",
         "alm_no_room",
         "alm_uplink_stall",
+        "alm_child_silent",
     ];
     let mut changes: Vec<Change> = Vec::new();
     for t in 0..PICTURES {
         if t == PICTURES - LAST {
             before = counts();
+        }
+        if stop_at == Some(t / 14) && stopped.is_none() {
+            let legs = phone.wire.call_leg_stats();
+            let most = legs.iter().max_by_key(|l| l.send_bps);
+            let named = |l: &LegStats| w.nodes.iter().position(|n| *n.name == *l.member.0);
+            if let Some(i) = most.and_then(named) {
+                w.net.vanish(w.nodes[i].hash);
+                stopped = Some(i);
+            }
         }
         let all = phone.wire.call_counters();
         let now: Vec<u64> = watched
@@ -1777,6 +1793,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     let after = counts();
 
     let without: Vec<(usize, u64)> = (1..N)
+        .filter(|i| Some(*i) != stopped)
         .map(|i| (i, after[i] - before[i]))
         .filter(|(_, c)| *c < 25)
         .collect();
@@ -1806,7 +1823,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         w.net.datagram_stats(phone.hash),
     );
     println!(
-        "stream to {} viewers over the wire, the phone's line {} kbit/s: {links} links; in each second the phone \
+        "stream to {} viewers over the wire, the phone's line {} kbit/s, stopped {stopped:?}: {links} links; in each second the phone \
          sent media to {copies:?} \
          members, a picture was {sizes:?} bytes (told {targets:?} kbit/s), {seeing:?} viewers were handed one, {queued:?} ms stood on the \
          uplink, and the far ends said of the line (queue ms, kbit/s through) {far_ends:?}; the last viewer's first \
