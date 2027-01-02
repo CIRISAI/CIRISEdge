@@ -1574,6 +1574,9 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     // When, what it had counted, the legs it sent to, what stood on its line
     // (for good, and now), and what its budget left media (kbit/s).
     type Change = (u64, Vec<u64>, Vec<usize>, Option<(u64, u64)>, Option<u64>);
+    // The pacer's rate and what it leaves media (kbit/s), the pictures'
+    // chunks that wait in it, and those thrown away as old and as too many.
+    type Paced = (Option<u64>, Option<u64>, u32, u64, u64);
     const N: usize = 101;
     const PHONE: usize = 0;
     // 14 pictures a second of 892 bytes: 100 kbit/s of media, some 170 on the
@@ -1678,11 +1681,11 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     // a picture, how many viewers were handed a picture in it, how long the
     // queue on the uplink was, and what the far ends said of the line.
     let mut queued: Vec<u64> = Vec::new();
-    let mut lines: Vec<Option<(u64, u64)>> = Vec::new();
+    let mut heard: Vec<Option<(u64, u64)>> = Vec::new();
     // What the phone's pacer held to: the rate in force and what it leaves
     // media (kbit/s), the pictures' chunks that wait in it, and those it has
     // thrown away as too old and as too many.
-    let mut paced: Vec<(Option<u64>, Option<u64>, u32, u64, u64)> = Vec::new();
+    let mut paced: Vec<Paced> = Vec::new();
     let mut copies: Vec<usize> = Vec::new();
     let mut sizes: Vec<usize> = Vec::new();
     // The target the call named, kbit/s: none before the first.
@@ -1754,7 +1757,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             second = now;
             queued.push(w.net.uplink_wait_ms(phone.hash));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s
-            lines.push(phone.wire.line().map(|l| {
+            heard.push(phone.wire.line().map(|l| {
                 (
                     l.queue_ms,
                     l.through_bps.map_or(0, |b| b.round() as u64 / 1_000),
@@ -1806,7 +1809,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         "stream to {} viewers over the wire, the phone's line {} kbit/s: {links} links; in each second the phone \
          sent media to {copies:?} \
          members, a picture was {sizes:?} bytes (told {targets:?} kbit/s), {seeing:?} viewers were handed one, {queued:?} ms stood on the \
-         uplink, and the far ends said of the line (queue ms, kbit/s through) {lines:?}; the last viewer's first \
+         uplink, and the far ends said of the line (queue ms, kbit/s through) {heard:?}; the last viewer's first \
          picture was sent {} ms after the start; refusals counted: {:?}; the phone counted {said:?}",
         N - 1,
         line_bps / 1_000,
