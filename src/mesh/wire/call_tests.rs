@@ -1562,6 +1562,9 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 #[tokio::test(start_paused = true)]
 #[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
 async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_one_copy() {
+    // When, what it had counted, the legs it sent to, what stood on its line
+    // (for good, and now), and what its budget left media (kbit/s).
+    type Change = (u64, Vec<u64>, Vec<usize>, Option<(u64, u64)>, Option<u64>);
     const N: usize = 101;
     const PHONE: usize = 0;
     // 14 pictures a second of 700 bytes: 78 kbit/s of media, some 130 on the
@@ -1569,6 +1572,11 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     const LINE_BPS: u64 = 300_000;
     const PICTURES: u32 = 420;
     const LAST: u32 = 42;
+    // `LOG=ciris_edge::alm_decision=debug` writes every tree's decisions.
+    if let Ok(filter) = std::env::var("LOG") {
+        let log = tracing_subscriber::fmt().with_env_filter(filter);
+        let _ = log.with_ansi(false).try_init();
+    }
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
         let model = crate::mesh::link::mem::DatagramModel {
@@ -1661,9 +1669,44 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     let mut seeing: Vec<usize> = Vec::new();
     let mut before = counts();
     let mut second = counts();
+    // Each change at the phone's tree, and of the legs it sent to in the
+    // second before.
+    let watched = [
+        "alm_admit",
+        "alm_shed",
+        "alm_line_bound",
+        "alm_no_room",
+        "alm_uplink_stall",
+    ];
+    let mut changes: Vec<Change> = Vec::new();
     for t in 0..PICTURES {
         if t == PICTURES - LAST {
             before = counts();
+        }
+        let all = phone.wire.call_counters();
+        let now: Vec<u64> = watched
+            .iter()
+            .map(|k| all.get(k).copied().unwrap_or(0))
+            .collect();
+        let to: Vec<usize> = phone
+            .wire
+            .call_leg_stats()
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.send_bps > 10_000)
+            .map(|(i, _)| i)
+            .collect();
+        if changes
+            .last()
+            .is_none_or(|(_, was, legs, _, _)| *was != now || *legs != to)
+        {
+            changes.push((
+                phone.clock.now_ms().saturating_sub(began),
+                now,
+                to,
+                phone.wire.line().map(|l| (l.queue_ms, l.now_ms)),
+                phone.budget.borrow().media_bps.map(|b| b / 1_000),
+            ));
         }
         let told = target.load(Ordering::Relaxed);
         let len = usize::try_from((told / 8 / 14).clamp(100, 700)).unwrap();
@@ -1728,6 +1771,10 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         .filter(|(_, c)| *c > 0)
         .collect();
     let node_said = phone.wire.counts();
+    println!(
+        "the phone's tree at each change (ms from the start, {watched:?}, the legs it sent to, what stood on its \
+         line for good and now, what its budget left media): {changes:?}"
+    );
     println!(
         "the phone's pacer, each second (rate and media kbit/s, chunks of pictures waiting, thrown away as old, \
          as too many): {paced:?}; the phone's node counted {node_said:?}; its datagrams: {:?}",
