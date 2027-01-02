@@ -348,9 +348,47 @@ What that does not do:
 - The runs stop one member. Two that stop one after the other within the seconds of the hand-over
   were not run.
 
+The phone's stream with sound (CIRISEdge#1333). The runs above carry a picture and no sound. A
+sound frame is a chunk of its own. A chunk adds 156 bytes to its media (header 52, two tags of 16,
+source time 8, signature 64) and the layers below add 97 to each datagram (link seal 26, link
+sequence 4, transport framing 48 and 19): 253 bytes on every chunk.
+
+| sound frame | on the line | 24 kbit/s of sound costs |
+|---|---|---|
+| 60 bytes every 20 ms, as the hosts send it | 313 bytes, 50 a second | 125 kbit/s |
+| 180 bytes every 60 ms | 433 bytes, 16.7 a second | 58 kbit/s |
+
+The least target with a picture in it is 100 kbit/s for sound and picture together. Beside the
+sound that leaves 14 pictures a second of 678 bytes, about 161 kbit/s on the line, so the least
+stream with a picture is about 286 kbit/s on the line with frames of 20 ms and about 219 with
+frames of 60 ms (reckoned). Measured with whole call nodes, one stream that carries both, as a host
+publishes a camera with a microphone, and an encoder that leaves the sound out of what it is told
+when it sizes a picture:
+
+| sound frame | phone's line | what the phone is told (kbit/s) | picture chunks its pacer throws away as too old |
+|---|---|---|---|
+| 20 ms | 300 | 100 for 17 s, then the voice alone for 7 s, then 100 | 194, in the first 18 s |
+| 20 ms | 350 | 100 for 15 s, then the voice alone for 6 s, then 100 and 200 | 42, in the first 3 s |
+| 20 ms | 400 | 100, then 114 and 228 | 17, at the start |
+| 20 ms | 450 | 100, then 132 and 265 | none |
+| 60 ms | 300 | 100, then 112 and 224 | 16, at the start |
+| 60 ms | 350 | 100, then 150 and 300 | none |
+
+The voice alone means the host is to switch its camera off. In the four runs that are never told
+it, every viewer is handed a picture in every second from the fourth and at least nine in ten of
+each second's sound from the sixth, and the phone sends to one member from the fourth second. The
+run with frames of 20 ms on 400 kbit/s is a test beside the release's call.
+
+What that does not do: nothing is changed by it. The ways on are longer sound frames from the
+hosts, or several sound frames under one chunk among 48 nodes, and which the release's call takes
+is not decided. The class is not run with sound. And two streams of one publisher, a camera and a
+screen, each choose their own first member, for the wait before a join and the order in which a
+publisher keeps its members are drawn for each stream: a slow phone that shares its screen would
+send to two.
+
 What is left for the two calls: both over the mesh and between devices (being let in takes a real
-group, 8.5); and a standby parent, which sends a viewer of the small picture a second copy of all
-it takes, and a publisher's line a copy it may not carry.
+group, 8.5); the sound of a stream on a slow line; and a standby parent, which sends a viewer of
+the small picture a second copy of all it takes, and a publisher's line a copy it may not carry.
 
 ### 8.5 What these tables do not cover
 
@@ -366,8 +404,8 @@ it takes, and a publisher's line a copy it may not carry.
   second one has taken over.
 - A call of 47 and 48 nodes together. A 47 node cannot attend a call of more than 16, so the larger
   calls are of 48 nodes only.
-- Sound. A sound chunk is 60 bytes of sound under 156 of chunk and 26 of link seal; 49 open
-  microphones are their own table, which is not here.
+- Sound in the class. What a sound frame costs on the line is in 8.4, and the phone's stream is
+  run with it. The class is not, and 49 open microphones are their own table, which is not here.
 
 ### 8.6 Past 100 viewers: one stream to 100,000, and a stream that is kept
 

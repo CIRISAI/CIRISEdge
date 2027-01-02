@@ -72,6 +72,16 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
     viewer that lives is handed one in every second from 9 to 11 seconds after the stop. The run that stops it at the
     twelfth second is a test (`..._comes_back_when_its_relay_stops`). A far end that has never reported, which is a
     node before 47.9.0, is not read as silent.
+
+    These runs carry a picture and no sound, and a live stream has sound. With sound the run does not hold on the
+    300 kbit/s line (CIRISEdge#1333). A sound frame is a chunk of its own, and a chunk adds 253 bytes on the line to
+    what it carries: 60 bytes of sound every 20 ms, as the hosts send it, go out as 313, which is 125 kbit/s for
+    24 kbit/s of sound. With whole nodes and one stream that carries both, as a host publishes a camera with a
+    microphone: on 300 kbit/s the phone is told the voice alone for 7 of its 30 seconds, on 350 for 6, and from 400
+    it is never told less than the least target with a picture in it. With sound frames of 60 ms it holds on 300.
+    A run with sound, frames of 20 ms on a line of 400 kbit/s, is a test beside the release's
+    (`..._with_sound_...`). Which the release's call takes, a phone with more line or longer sound frames, is not
+    decided.
   - **Being let in.** Whoever came into a new call as the seventh or later held the Welcome within seconds and was
     not let in until they pressed again, a minute later: found by the Server's run of eight whole servers
     (CIRISEdge#1327). A row's leaves were checked at the door up to the first whose vouch the door had not read, the
