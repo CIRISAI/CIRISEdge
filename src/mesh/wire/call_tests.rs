@@ -1536,8 +1536,10 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 /// sends, to anybody, goes through an uplink of 220 kbit/s, which one copy of
 /// the stream fits in and two do not. Nobody tells the phone so: its pacer
 /// reads the line as a node's does, and its call reads the pacer's budget
-/// through the node's own gauges. The links are those of the call's cut, so
-/// most viewers have no link to the phone and none to the member it sends to.
+/// through the node's own gauges. Its encoder does as the call tells it: a
+/// picture is no larger than the target leaves room for. The links are those
+/// of the call's cut, so most viewers have no link to the phone and none to
+/// the member it sends to.
 ///
 /// Would catch, beside what the run of the cores catches: a node whose call
 /// does not hear what its pacer found, so that the phone sends a copy to
@@ -1550,7 +1552,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     const PHONE: usize = 0;
     // 14 pictures a second of 700 bytes: 78 kbit/s of media, some 130 on the wire.
     const LINE_BPS: u64 = 220_000;
-    const PICTURES: u32 = 170;
+    const PICTURES: u32 = 420;
     const LAST: u32 = 42;
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
@@ -1590,15 +1592,39 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         )
         .await
         .unwrap();
+    // The phone's encoder does as it is told, as a phone's does: a picture is
+    // as large as the target the call names leaves for 14 of them a second, and
+    // never larger than 700 bytes.
+    let target = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    {
+        let (wire, target) = (phone.wire.clone(), Arc::clone(&target));
+        tokio::spawn(async move {
+            while let Some(e) = wire.next_call_event().await {
+                if let WireEvent::Call {
+                    event: CallEvent::TargetBitrate { bps },
+                    ..
+                } = e
+                {
+                    target.store(bps, Ordering::Relaxed);
+                }
+            }
+        });
+    }
     let began = phone.clock.now_ms();
     let counts = || -> Vec<u64> { lock(&heard).iter().map(|h| h.0).collect() };
-    // To how many members the phone sent media in each second.
+    // For each second: to how many members the phone sent media, the bytes of
+    // a picture, and how many viewers were handed a picture in it.
     let mut copies: Vec<usize> = Vec::new();
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut seeing: Vec<usize> = Vec::new();
     let mut before = counts();
+    let mut second = counts();
     for t in 0..PICTURES {
         if t == PICTURES - LAST {
             before = counts();
         }
+        let told = target.load(Ordering::Relaxed);
+        let len = usize::try_from((told / 8 / 14).clamp(100, 700)).unwrap();
         phone
             .wire
             .push_media(
@@ -1606,7 +1632,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
                 MediaFrame {
                     codec: CodecClass::Svc,
                     layer: Layer::BASE,
-                    bytes: vec![0xAB; 700],
+                    bytes: vec![0xAB; len],
                     capture_ms: phone.clock.now_ms(),
                 },
             )
@@ -1614,7 +1640,11 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         tokio::time::sleep(Duration::from_millis(70)).await;
         if t % 14 == 13 {
             let legs = phone.wire.call_leg_stats();
-            copies.push(legs.iter().filter(|l| l.send_bps > 40_000).count());
+            copies.push(legs.iter().filter(|l| l.send_bps > 10_000).count());
+            sizes.push(len);
+            let now = counts();
+            seeing.push((1..N).filter(|i| now[*i] > second[*i]).count());
+            second = now;
         }
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1633,9 +1663,16 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         .filter_map(|h| h.1)
         .max()
         .unwrap_or(0);
+    let said: BTreeMap<&'static str, u64> = phone
+        .wire
+        .call_counters()
+        .into_iter()
+        .filter(|(k, c)| *c > 0 && (k.starts_with("alm_") || k.starts_with("call_")))
+        .collect();
     println!(
-        "stream to {} viewers over the wire: {links} links; the phone sent media to {copies:?} members in each \
-         second; the last viewer's first picture was sent {} ms after the start; refusals counted: {:?}",
+        "stream to {} viewers over the wire: {links} links; in each second the phone sent media to {copies:?} \
+         members, a picture was {sizes:?} bytes, and {seeing:?} viewers were handed one; the last viewer's first \
+         picture was sent {} ms after the start; refusals counted: {:?}; the phone counted {said:?}",
         N - 1,
         first.saturating_sub(began),
         refused(&w),
