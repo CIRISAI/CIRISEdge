@@ -254,6 +254,14 @@ one process):
 - **The class holds.** Five pictures a second from everybody; in the five seconds counted the
   teacher's host is handed every picture of all 49 students, every student's host every picture of
   the teacher, whole, and no student's host a picture of another student. 483 links.
+- **The class hears.** The teacher's stream carries sound beside its picture, a frame every 20 ms,
+  and every student's host is handed at least nine in ten of the 250 frames of the five seconds,
+  where the devices relay and where none does. Where a student speaks too and every other student
+  takes that student's sound alone, everybody is handed both voices, and no link is asked for
+  beyond the plan. That run found that a node handed its own host all it took of a stream: the
+  students whose devices pass the speaker's picture on to the teacher were handed it as well, 175
+  pictures in five seconds. A host is now handed the layers it asked for (CIRISEdge#1334). The
+  lines have no limit in these runs.
 - **The class holds where no device relays.** The teacher has 19 links by the cut. No ask finds a
   way, 30 links come up because a call asked for them (line 9), and the count is the same. At the
   call core the last student's first picture reached the teacher 6.0 s after the streams were
@@ -381,10 +389,10 @@ run with frames of 20 ms on 400 kbit/s is a test beside the release's call.
 
 What that does not do: nothing is changed by it. The ways on are longer sound frames from the
 hosts, or several sound frames under one chunk among 48 nodes, and which the release's call takes
-is not decided. The class is not run with sound. And two streams of one publisher, a camera and a
-screen, each choose their own first member, for the wait before a join and the order in which a
-publisher keeps its members are drawn for each stream: a slow phone that shares its screen would
-send to two.
+is not decided. The class is run with sound on lines without a limit, which says that the sound
+arrives and not what it costs. And two streams of one publisher, a camera and a screen, each choose
+their own first member, for the wait before a join and the order in which a publisher keeps its
+members are drawn for each stream: a slow phone that shares its screen would send to two.
 
 What is left for the two calls: both over the mesh and between devices (being let in takes a real
 group, 8.5); the sound of a stream on a slow line; and a standby parent, which sends a viewer of
@@ -404,8 +412,9 @@ the small picture a second copy of all it takes, and a publisher's line a copy i
   second one has taken over.
 - A call of 47 and 48 nodes together. A 47 node cannot attend a call of more than 16, so the larger
   calls are of 48 nodes only.
-- Sound in the class. What a sound frame costs on the line is in 8.4, and the phone's stream is
-  run with it. The class is not, and 49 open microphones are their own table, which is not here.
+- What sound costs the lines of a class. What a sound frame costs on the line is in 8.4, and the
+  phone's stream is run with it on a line with a limit. The class is run with one and with two
+  voices on lines without a limit; 49 open microphones are their own table, which is not here.
 
 ### 8.6 Past 100 viewers: one stream to 100,000, and a stream that is kept
 

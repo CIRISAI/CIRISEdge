@@ -38,6 +38,14 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
     where none does. Where none does, no ask along the links finds a way, and a call that nobody has offered a stream
     for five seconds asks its node for a link to the stream's publisher: 30 links came up so, and the teacher ended
     with a link to every student.
+
+    The teacher speaks in these runs: its stream carries sound beside the picture, and every student's host is
+    handed at least nine in ten of it. In a third run a student speaks too and every other student takes that
+    student's sound alone: everybody is handed both voices. That run found a defect, which is mended: the hosts of
+    students whose devices pass the speaker's picture on to the teacher were handed that picture too, 175 in five
+    seconds, for a node handed its host all it took of a stream. A host is now handed the layers it asked for
+    (CIRISEdge#1334). The lines of these runs have no limit, so they say that the sound arrives and not what it
+    costs a line (CIRISEdge#1333).
   - **The phone's stream holds where the call cores of 101 members run in one process** (`call::core::tests::big`):
     all 100 viewers are handed it and the phone sends to one member. **With whole call nodes it holds too**
     (`mesh::wire::call::tests`). The phone has a line of 300 kbit/s there, which carries one copy of the least
