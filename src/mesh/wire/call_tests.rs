@@ -1044,6 +1044,35 @@ async fn a_call_of_fifty_asks_for_the_links_of_its_cut() {
     assert_eq!(wants(&asked, "release"), names(&gone));
 }
 
+/// A list of more attendees than a call takes is refused by name, and nothing
+/// moves: no link is asked for or given back on its account, and the list
+/// before it stands.
+///
+/// Would catch: a list that the call drops with a count after the node has
+/// asked for the links of its cut, so that the host believes it stands.
+#[tokio::test(start_paused = true)]
+async fn a_list_of_too_many_attendees_is_refused_and_changes_nothing() {
+    let w = World::with_hub(&["alice", "bob"], GroupHub::new());
+    let asked: Arc<Asked> = Arc::default();
+    let wire = &w.nodes[0].wire;
+    wire.set_media_links(asked.clone());
+    assert_eq!(wire.join(w.spec(0)).await.unwrap(), JoinOutcome::Started);
+    let name = |i: usize| PeerRef::new(format!("node-{i:03}").as_str());
+    let fifty: Vec<PeerRef> = (0..50).map(name).collect();
+    wire.set_call_attendees(fifty).unwrap();
+    let before = lock(&wire.shared.wanted).clone();
+    lock(&asked.0).clear();
+    let many: Vec<PeerRef> = (0..=MAX_ATTENDEES).map(name).collect();
+    let e = wire.set_call_attendees(many).unwrap_err();
+    assert_eq!(e.token(), "call_attendees_full");
+    assert!(
+        lock(&asked.0).is_empty(),
+        "no link was asked for or given back"
+    );
+    assert_eq!(*lock(&wire.shared.wanted), before);
+    assert_eq!(wire.counts().get("call_attendees_full").copied(), Some(1));
+}
+
 /// **A link the call asks for beyond its plan.** In a call of 50 the call says
 /// that nobody offers it a stream its viewer shows, and asks for a link to the
 /// publisher, a member the plan gives this node no link to. The runtime is
@@ -1231,6 +1260,50 @@ struct Class {
 /// The teacher of a class is its first member.
 const TEACHER: usize = 0;
 
+/// `rounds` pictures from every member of a class, five a second: 200 bytes
+/// small, and from the teacher 600 more. After each, the links the calls asked
+/// the runtime for and that are not up come up, and are written to `dialled`.
+async fn class_pictures(
+    w: &mut World,
+    streams: &[StreamId],
+    dials: &Dials,
+    dialled: &mut Vec<(usize, usize)>,
+    rounds: u64,
+) {
+    for _ in 0..rounds {
+        for (i, node) in w.nodes.iter().enumerate() {
+            let push = |layer: Layer, len: usize| {
+                node.wire
+                    .push_media(
+                        streams[i],
+                        MediaFrame {
+                            codec: CodecClass::Svc,
+                            layer,
+                            bytes: vec![0xAB; len],
+                            capture_ms: node.clock.now_ms(),
+                        },
+                    )
+                    .unwrap();
+            };
+            push(Layer::BASE, 200);
+            if i == TEACHER {
+                push(UPPER, 600);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let asked: Vec<(usize, String)> = std::mem::take(&mut *lock(dials));
+        for (a, name) in asked {
+            let Some(b) = w.nodes.iter().position(|x| x.name == name) else {
+                continue;
+            };
+            if a != b && !w.ends.contains_key(&(a, b)) {
+                w.connect(a.min(b), a.max(b)).await;
+                dialled.push((a, b));
+            }
+        }
+    }
+}
+
 /// A class with whole call nodes: the nodes of `w`, linked and not yet in the
 /// call. Every student sends a small picture five times a second and shows
 /// the teacher alone; the teacher sends a whole picture and shows every
@@ -1305,56 +1378,12 @@ async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
             .unwrap();
         streams.push(s);
     }
-    // A picture from everybody: 200 bytes small, and from the teacher 600 more.
-    let round = |w: &World| {
-        for (i, node) in w.nodes.iter().enumerate() {
-            let push = |layer: Layer, len: usize| {
-                node.wire
-                    .push_media(
-                        streams[i],
-                        MediaFrame {
-                            codec: CodecClass::Svc,
-                            layer,
-                            bytes: vec![0xAB; len],
-                            capture_ms: node.clock.now_ms(),
-                        },
-                    )
-                    .unwrap();
-            };
-            push(Layer::BASE, 200);
-            if i == TEACHER {
-                push(UPPER, 600);
-            }
-        }
-    };
-    // Five pictures a second for `rounds` of them, and the links the calls
-    // asked for meanwhile come up.
     let mut dialled = Vec::new();
-    let mut pictures = |w: &mut World, rounds: u64| {
-        let (round, dials, dialled) = (&round, &dials, &mut dialled);
-        async move {
-            for _ in 0..rounds {
-                round(w);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let asked: Vec<(usize, String)> = std::mem::take(&mut *lock(dials));
-                for (a, name) in asked {
-                    let Some(b) = w.nodes.iter().position(|x| x.name == name) else {
-                        continue;
-                    };
-                    if a != b && !w.ends.contains_key(&(a, b)) {
-                        w.connect(a.min(b), a.max(b)).await;
-                        dialled.push((a, b));
-                    }
-                }
-            }
-        }
-    };
-
-    pictures(w, 100).await;
+    class_pictures(w, &streams, &dials, &mut dialled, 100).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let before = lock(&handed).clone();
     let sent = 25;
-    pictures(w, sent).await;
+    class_pictures(w, &streams, &dials, &mut dialled, sent).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = lock(&handed).clone();
     let got = |node: usize, stream: usize, layer: Layer| {

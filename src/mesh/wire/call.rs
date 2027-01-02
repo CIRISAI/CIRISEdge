@@ -143,7 +143,7 @@ use crate::call::api::{
 use crate::call::auth::{BindingSigner, CodecMap, Framing, MemberAnswer, StreamKind};
 use crate::call::core::{
     CallEvent, CallStart, CallSummary, CoreError, FirstSound, LegMs, LegPath, LegStats, Roster,
-    RosterMember, StreamStats,
+    RosterMember, StreamStats, MAX_ATTENDEES,
 };
 use crate::call::group::{
     CallGroupError, CallGroupState, CallGroupView, CallGroups, CallReach, CallSaid,
@@ -2648,8 +2648,16 @@ impl CallWire {
     /// Who attends now.
     ///
     /// # Errors
-    /// [`CallWireError`].
+    /// [`CallWireError`]. A list of more than [`MAX_ATTENDEES`] is refused as
+    /// [`CoreError::TooManyAttendees`], and the list before it stands.
     pub fn set_call_attendees(&self, attendees: Vec<PeerRef>) -> Result<(), CallWireError> {
+        // A list the call would not take is refused here, by name and before
+        // anything moves: the call can only count it, and by then this node
+        // would have asked for the links of a list that does not stand.
+        if attendees.len() > MAX_ATTENDEES {
+            self.shared.refuse(CoreError::TooManyAttendees.token());
+            return Err(CallWireError::Core(CoreError::TooManyAttendees));
+        }
         let (call, room, skip) = {
             let mut g = lock(&self.shared.state);
             let a = g.active.as_mut().ok_or(CallWireError::NoCall)?;
