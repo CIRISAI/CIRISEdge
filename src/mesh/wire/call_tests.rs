@@ -1542,6 +1542,15 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 /// call's cut, so most viewers have no link to the phone and none to the
 /// member it sends to.
 ///
+/// The camera's best is the least the call names while a camera is on,
+/// 100 kbit/s (`fair::LEAST_TARGET_BPS`): 892 bytes 14 times a second, 213
+/// kbit/s on the line. Up to 2027-01-02 it made 700 bytes, and of that
+/// picture two copies fit the line, so the run did not have the phone it
+/// names. `PICTURE=700` is that run still, as a measurement: the phone sends
+/// to two, and after two clean seconds lets two more in as standbys, which
+/// are sent a picture of one layer whole; the line fills and it gives three
+/// up within the second.
+///
 /// Why 300 and not less: a line that leaves sound and picture less than
 /// 100 kbit/s is told after 12 seconds to switch its camera off
 /// (`fair::VOICE_ALONE_BPS`), in a call of any size, and 220 kbit/s is such
@@ -1567,9 +1576,10 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     type Change = (u64, Vec<u64>, Vec<usize>, Option<(u64, u64)>, Option<u64>);
     const N: usize = 101;
     const PHONE: usize = 0;
-    // 14 pictures a second of 700 bytes: 78 kbit/s of media, some 130 on the
-    // wire and 163 on the line with each datagram's framing.
+    // 14 pictures a second of 892 bytes: 100 kbit/s of media, some 170 on the
+    // wire and 213 on the line with each datagram's framing.
     const LINE_BPS: u64 = 300_000;
+    const BEST: u64 = crate::call::fair::LEAST_TARGET_BPS / 8 / 14;
     const PICTURES: u32 = 420;
     const LAST: u32 = 42;
     // `LOG=ciris_edge::alm_decision=debug` writes every tree's decisions.
@@ -1578,14 +1588,14 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         let _ = log.with_ansi(false).try_init();
     }
     // Another phone, for a measurement: `LINE=220` is its line in kbit/s and
-    // `PICTURE=1400` the largest picture its camera makes, in bytes. What the
+    // `PICTURE=700` the largest picture its camera makes, in bytes. What the
     // release has to hold is the run with neither set.
     let from_env = |name: &str, or: u64| {
         let v = std::env::var(name).ok();
         v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(or)
     };
     let line_bps = 1_000 * from_env("LINE", LINE_BPS / 1_000);
-    let largest = from_env("PICTURE", 700);
+    let largest = from_env("PICTURE", BEST);
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
         let model = crate::mesh::link::mem::DatagramModel {
@@ -1626,7 +1636,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         .unwrap();
     // The phone's encoder does as it is told, as a phone's does: a picture is
     // as large as the target the call names leaves for 14 of them a second, and
-    // never larger than 700 bytes.
+    // never larger than its camera's best.
     let target = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     {
         let (wire, target) = (phone.wire.clone(), Arc::clone(&target));
