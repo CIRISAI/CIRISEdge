@@ -421,7 +421,7 @@ dependencies = [
 [[package]]
 name = "ceg-store"
 version = "0.0.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=82cfd3d6c2da322e4103bc3dae80d43cdd50c5e7#82cfd3d6c2da322e4103bc3dae80d43cdd50c5e7"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc#0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc"
 dependencies = [
  "crc32fast",
  "fs4",
@@ -568,8 +568,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-crypto"
-version = "27.5.0"
-source = "git+https://github.com/emooreatx/CIRISEdge?rev=4c53faaea8e766ca9d20636b8112c0e54ba3e8d6#4c53faaea8e766ca9d20636b8112c0e54ba3e8d6"
+version = "27.6.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "aes-gcm 0.10.3",
  "chacha20poly1305 0.10.1",
@@ -643,8 +643,8 @@ source = "git+https://github.com/CIRISAI/CIRISKernel?tag=kernel-v0.18.0#39454774
 
 [[package]]
 name = "ciris-keyring"
-version = "27.4.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
+version = "27.6.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -675,12 +675,13 @@ dependencies = [
  "tokio",
  "tracing",
  "winapi",
+ "zeroize",
 ]
 
 [[package]]
 name = "ciris-persist"
 version = "63.11.0"
-source = "git+https://github.com/CIRISAI/CIRISPersist?rev=82cfd3d6c2da322e4103bc3dae80d43cdd50c5e7#82cfd3d6c2da322e4103bc3dae80d43cdd50c5e7"
+source = "git+https://github.com/CIRISAI/CIRISPersist?rev=0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc#0ad3321f4410ee0ada1cb7561a8513dd59fc1dbc"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -716,8 +717,8 @@ dependencies = [
 
 [[package]]
 name = "ciris-verify-core"
-version = "27.4.1"
-source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.4.1#6f30946882a14d326061d44d8bdebf8428284b21"
+version = "27.6.0"
+source = "git+https://github.com/CIRISAI/CIRISVerify?tag=v27.6.0#b3156d23a8fa748b8f6fea1b0a93bcb8227d6f57"
 dependencies = [
  "android_system_properties",
  "base64 0.21.7",
