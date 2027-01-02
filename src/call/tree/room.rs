@@ -4206,7 +4206,7 @@ pub enum TreeOut {
         hops: u8,
     },
     /// Nobody offers a stream this node's viewer shows: ask the node for a
-    /// link to `to`, the stream's publisher ([`LINK_AFTER_MS`]).
+    /// link to `to`, the stream's publisher (`LINK_AFTER_MS`).
     WantLink {
         /// The publisher.
         to: MemberIx,
