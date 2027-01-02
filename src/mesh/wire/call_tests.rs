@@ -1077,8 +1077,8 @@ const UPPER: Layer = Layer {
     quality: 0,
 };
 
-/// The nodes of a large call, linked as the call's cut says and no further,
-/// and in the call.
+/// The nodes of a large call, linked as the call's cut says and no further.
+/// They are not in the call yet ([`World::join_all`]).
 async fn large_world(n: usize) -> (World, usize) {
     let names = many(n);
     let mut w = World::new(&names).await;
@@ -1098,7 +1098,6 @@ async fn large_world(n: usize) -> (World, usize) {
             links += 1;
         }
     }
-    w.join_all().await;
     (w, links)
 }
 
@@ -1140,6 +1139,7 @@ async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() 
     const N: usize = 50;
     const TEACHER: usize = 0;
     let (w, links) = large_world(N).await;
+    w.join_all().await;
     let names: Vec<PeerRef> = w.nodes.iter().map(|n| PeerRef::new(n.name)).collect();
 
     // Each node's host: it counts the frames it is handed, and says what it
@@ -1285,49 +1285,43 @@ async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() 
     );
 }
 
-/// A line of so many bits a second, as a node's budget says it to the call.
-struct FixedLine(f64);
-impl CallGauges for FixedLine {
-    fn budget(&self) -> Option<CallBudget> {
-        Some(CallBudget {
-            rate_bps: Some(self.0),
-            media_bps: Some(self.0 * 0.85),
-            stall: false,
-            backlog_ms: None,
-            age_ms: 0,
-        })
-    }
-
-    fn rtt_ms(&self, _link: LinkHandle) -> Option<f64> {
-        None
-    }
-
-    fn queue_age_ms(&self, _link: LinkHandle) -> Option<f64> {
-        None
-    }
-}
-
 /// **One slow phone's stream over the nodes' own wire: 100 viewers, and the
 /// phone sends one copy.** The same call as
 /// `call::core::tests::big::one_phones_stream_reaches_a_hundred_viewers_over_one_copy`
-/// with whole calls of nodes, real keys and sealed links. The phone's budget
-/// says 220 kbit/s, which one copy of the stream fits in and two do not. The
-/// links are those of the call's cut, so most viewers have no link to the
-/// phone and none to the member it sends to.
+/// with whole calls of nodes, real keys and sealed links. Everything the phone
+/// sends, to anybody, goes through an uplink of 220 kbit/s, which one copy of
+/// the stream fits in and two do not. Nobody tells the phone so: its pacer
+/// reads the line as a node's does, and its call reads the pacer's budget
+/// through the node's own gauges. The links are those of the call's cut, so
+/// most viewers have no link to the phone and none to the member it sends to.
 ///
-/// Would catch, beside what the run of the cores catches: a node's wire that
-/// does not hand the budget to the call, so that the phone sends a copy to
-/// every link; and a relay that passes the stream on slower than it comes.
+/// Would catch, beside what the run of the cores catches: a node whose call
+/// does not hear what its pacer found, so that the phone sends a copy to
+/// every link that asks; and a relay that passes the stream on slower than it
+/// comes.
 #[tokio::test(start_paused = true)]
 #[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
 async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_one_copy() {
     const N: usize = 101;
     const PHONE: usize = 0;
     // 14 pictures a second of 700 bytes: 78 kbit/s of media, some 130 on the wire.
-    const LINE_BPS: f64 = 220_000.0;
+    const LINE_BPS: u64 = 220_000;
     const PICTURES: u32 = 170;
     const LAST: u32 = 42;
     let (w, links) = large_world(N).await;
+    for to in w.nodes.iter().skip(1) {
+        let model = crate::mesh::link::mem::DatagramModel {
+            rate_bps: Some(LINE_BPS),
+            uplink: true,
+            overhead: 97,
+            max_age_ms: 8_000,
+            ..Default::default()
+        };
+        w.net
+            .set_datagram_model(w.nodes[PHONE].hash, to.hash, model);
+    }
+    w.hear_the_line();
+    w.join_all().await;
     // Each host counts the pictures it is handed, and keeps when the first
     // of them was sent.
     let heard: Heard = Arc::new(Mutex::new(vec![(0, None); N]));
@@ -1342,7 +1336,6 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         });
     }
     let phone = &w.nodes[PHONE];
-    phone.wire.set_gauges(Arc::new(FixedLine(LINE_BPS)));
     tokio::time::sleep(Duration::from_millis(300)).await;
     let stream = phone
         .wire
