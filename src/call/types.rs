@@ -160,6 +160,24 @@ impl LayerPolicy {
             && layer.quality <= self.max_quality
     }
 
+    /// The least cap that admits whatever `self` or `other` admits: the greater
+    /// on each axis.
+    #[must_use]
+    pub const fn join(self, other: Self) -> Self {
+        const fn most(a: u8, b: u8) -> u8 {
+            if a > b {
+                a
+            } else {
+                b
+            }
+        }
+        Self {
+            max_spatial: most(self.max_spatial, other.max_spatial),
+            max_temporal: most(self.max_temporal, other.max_temporal),
+            max_quality: most(self.max_quality, other.max_quality),
+        }
+    }
+
     /// Whether a chunk of `codec` at `layer` passes this cap. An opaque chunk
     /// passes every cap.
     pub const fn admits_chunk(self, codec: CodecClass, layer: Layer) -> bool {

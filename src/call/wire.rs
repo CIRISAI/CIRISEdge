@@ -85,6 +85,9 @@ const KIND_PICTURE_ROOM: u8 = 0x0C;
 const KIND_LOOKS_AT: u8 = 0x0D;
 /// [`Carries`]' flag: the sender reads a picture that comes as a stream.
 const CARRIES_PICTURE_STREAMS: u8 = 0x01;
+/// [`Carries`]' flag: the layers the sender asks for on a SUBSCRIBE are the most that
+/// it and those it passes the stream on to need.
+const CARRIES_WHOLE_ASKS: u8 = 0x02;
 /// [`Hello`]'s flag: the sender holds a leaf of the group it names.
 const HELLO_MEMBER: u8 = 0x01;
 
@@ -704,6 +707,13 @@ pub struct Carries {
     /// ([`super::picture`]). An end that has not said so is sent none: a node up
     /// to 47.10.0 takes every stream and reads none, without a word.
     pub pictures: bool,
+    /// The layers the sender asks for on a SUBSCRIBE are the most that it and
+    /// those it passes the stream on to need (CC 5.3.3.9: "a relay forwards only
+    /// the streams and layers downstream asked for"). Only the ask of an end that
+    /// said so is obeyed: a node up to 47.11.2 asks for what its own viewer
+    /// shows, and a parent that sent it no more would starve whoever takes the
+    /// stream from it.
+    pub whole_asks: bool,
 }
 
 impl Carries {
@@ -714,11 +724,14 @@ impl Carries {
         prefix(&mut out, KIND_CARRIES);
         out.extend_from_slice(&self.most.to_be_bytes());
         out.extend_from_slice(&self.others.to_be_bytes());
-        out.push(if self.pictures {
-            CARRIES_PICTURE_STREAMS
-        } else {
-            0
-        });
+        let mut flags = 0;
+        if self.pictures {
+            flags |= CARRIES_PICTURE_STREAMS;
+        }
+        if self.whole_asks {
+            flags |= CARRIES_WHOLE_ASKS;
+        }
+        out.push(flags);
         out
     }
 
@@ -735,6 +748,7 @@ impl Carries {
                     most,
                     others,
                     pictures: flags & CARRIES_PICTURE_STREAMS != 0,
+                    whole_asks: flags & CARRIES_WHOLE_ASKS != 0,
                 }))
             }
             _ => None,
@@ -1031,6 +1045,41 @@ mod tests {
 
     fn sid(n: u8) -> StreamId {
         StreamId([n; 32])
+    }
+
+    /// Would catch: the flag of a whole ask moving or sharing a bit with the flag
+    /// for pictures; a node up to 47.10.0, which sends no flags, read as saying
+    /// either; a flag of a later build refusing the message.
+    #[test]
+    fn a_whole_ask_is_the_second_flag_of_what_an_end_carries() {
+        for (pictures, whole_asks) in [(false, false), (true, false), (false, true), (true, true)] {
+            let c = Carries {
+                most: 8_192,
+                others: 245,
+                pictures,
+                whole_asks,
+            };
+            let b = c.encode();
+            assert_eq!(b.len(), 11);
+            assert_eq!(b[10], u8::from(pictures) | (u8::from(whole_asks) << 1));
+            assert_eq!(Carries::decode(&b), Some(Ok(c)));
+        }
+        let said = Carries {
+            most: 8_192,
+            others: 245,
+            pictures: true,
+            whole_asks: true,
+        }
+        .encode();
+        // A node up to 47.10.0 sends the two numbers and no flags.
+        let old = Carries::decode(&said[..10]).unwrap().unwrap();
+        assert!(!old.pictures && !old.whole_asks);
+        // A later build's flags and bytes are not this build's to refuse.
+        let mut later = said.clone();
+        later[10] |= 0b1111_1100;
+        later.extend_from_slice(&[9, 9]);
+        let read = Carries::decode(&later).unwrap().unwrap();
+        assert!(read.pictures && read.whole_asks);
     }
 
     /// Would catch: a hello whose layout moves; one read with an unknown flag, cut

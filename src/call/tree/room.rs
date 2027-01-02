@@ -432,9 +432,18 @@ pub(super) struct AlmState {
     /// The members this node has a link to now (PeerUp, not PeerDown).
     peers: BTreeSet<MemberIx>,
     /// Whether this node enforces SUBSCRIBE layer caps (applies a child's
-    /// cap). Its own SUBSCRIBEs always carry theirs. The host's lever, off by
-    /// default until CC's 5.3.3.2.4 correction (design F.6).
+    /// cap). Its own SUBSCRIBEs always carry theirs. The host's lever, which a
+    /// call sets on (CC 5.3.3.9: "a relay forwards only the streams and layers
+    /// downstream asked for").
     layer_requests: bool,
+    /// The members whose end said that what it asks for is the most that it
+    /// and its listeners need ([`Carries::whole_asks`]). Only their caps are
+    /// applied, and only their caps lower what this node asks its own parent
+    /// for: a node that asks for what its own viewer shows may have listeners
+    /// who show more. Forgotten with the links to the member.
+    ///
+    /// [`Carries::whole_asks`]: crate::call::wire::Carries::whole_asks
+    asks_whole: BTreeSet<MemberIx>,
     /// Members not yet subscribed to one of this node's own streams,
     /// with since when: `(own stream, member)`.
     provisional: BTreeMap<(StreamId, MemberIx), u64>,
@@ -513,9 +522,14 @@ pub(super) struct AlmState {
     layer_caps: BTreeMap<(StreamId, MemberIx), LayerPolicy>,
     /// The streams that have carried sound.
     has_sound: BTreeSet<StreamId>,
-    /// The cap this node asks its parents for, per stream: carried on
-    /// every SUBSCRIBE it sends.
+    /// The cap this node's own viewer takes, per stream. Absent: everything.
+    /// What a SUBSCRIBE carries is [`Self::upstream_ask`], which joins the
+    /// listeners' caps to it.
     wanted_layers: BTreeMap<StreamId, LayerPolicy>,
+    /// What this node last asked each parent for, `(stream, parent)`: it
+    /// asks its primary again when what it and its listeners need is no
+    /// longer that.
+    asked: BTreeMap<(StreamId, MemberIx), Option<LayerPolicy>>,
     /// What the host should hear of (relay status), drained by the caller.
     pub(super) events: Vec<TreeEvent>,
     /// The last `RelayStatus` emitted, and the one seen last tick (a value
@@ -746,6 +760,7 @@ impl AlmState {
             bound_publisher: BTreeMap::new(),
             peers: BTreeSet::new(),
             layer_requests: false,
+            asks_whole: BTreeSet::new(),
             provisional: BTreeMap::new(),
             told_publisher: BTreeSet::new(),
             draining_parent: BTreeMap::new(),
@@ -778,6 +793,7 @@ impl AlmState {
             layer_caps: BTreeMap::new(),
             has_sound: BTreeSet::new(),
             wanted_layers: BTreeMap::new(),
+            asked: BTreeMap::new(),
             events: Vec::new(),
             relay_status: None,
             relay_status_pending: None,
@@ -1166,9 +1182,15 @@ impl AlmState {
     }
 
     /// The host's layer-cap lever: whether this node applies its children's
-    /// caps (off by default).
+    /// caps. A call sets it on; a bare state has it off.
     pub(super) fn set_layer_requests(&mut self, on: bool) {
         self.layer_requests = on;
+    }
+
+    /// `peer`'s end said that what it asks for is the most that it and its
+    /// listeners need. It holds until the links to it are gone.
+    pub(super) fn note_asks_whole(&mut self, peer: MemberIx) {
+        self.asks_whole.insert(peer);
     }
 
     /// 45.3 (R31 SelfStamp) — whether this node is withholding any of its
@@ -1351,6 +1373,8 @@ impl AlmState {
             parent_moves,
             relayed,
             layer_caps,
+            asks_whole,
+            asked,
             has_sound: _,
             pending_out,
             offered_at,
@@ -1423,6 +1447,7 @@ impl AlmState {
         }
         *peers = peers.iter().filter_map(to).collect();
         *leg_busy = leg_busy.iter().filter_map(to).collect();
+        *asks_whole = asks_whole.iter().filter_map(to).collect();
         *members = members.iter().filter_map(to).collect();
         *attending = attending.take().map(|a| a.iter().filter_map(to).collect());
         renumber_keys(leg_queue_ms, &to);
@@ -1431,6 +1456,7 @@ impl AlmState {
         renumber_keys(offered_at, &to);
         renumber_pairs(provisional, &to);
         renumber_pairs(layer_caps, &to);
+        renumber_pairs(asked, &to);
         renumber_pairs(readings, &to);
         pending_out.retain_mut(|o| to(&o.to).map(|n| o.to = n).is_some());
         for (_, p) in parent_moves {
@@ -1522,6 +1548,9 @@ impl AlmState {
     /// then stops, and nothing here tells. So each subscription is said again.
     /// An end that forgot nothing admits it again and changes nothing.
     pub(super) fn on_peer_up(&mut self, peer: MemberIx) {
+        // A new link: what the member said of its asks on the old one it says
+        // again on this one.
+        self.asks_whole.remove(&peer);
         if !self.peers.insert(peer) {
             let again: Vec<(StreamId, Role)> = self
                 .sels
@@ -1531,7 +1560,7 @@ impl AlmState {
                 .map(|(st, _, r)| (st, r))
                 .collect();
             for (stream, role) in again {
-                let frame = self.subscribe_frame(stream, role);
+                let frame = self.subscribe_frame(stream, role, peer);
                 self.pending_out.push(Outgoing { to: peer, frame });
             }
             return;
@@ -1552,6 +1581,9 @@ impl AlmState {
     /// The link to `peer` is gone, both ways.
     pub(super) fn on_peer_down(&mut self, peer: MemberIx) {
         self.peers.remove(&peer);
+        // What it said of its asks it said on those links; a new one says it again.
+        self.asks_whole.remove(&peer);
+        self.asked.retain(|(_, p), _| *p != peer);
         self.on_parent_link_down(peer);
         self.on_child_link_down(peer);
     }
@@ -2096,11 +2128,52 @@ impl AlmState {
             .sum()
     }
 
-    /// The SUBSCRIBE this node sends `parent` for `stream` in `role`: with
-    /// this node's layer cap for the stream: every SUBSCRIBE carries its
-    /// maxima, whether or not the parent applies them.
-    fn subscribe_frame(&self, stream: StreamId, role: Role) -> CallFrameOwned {
-        let layers = self.wanted_layers.get(&stream).copied();
+    /// The cap of `child` for `stream` that this node goes by, as its parent.
+    /// `None`: everything. That is what a child without a cap takes, and what
+    /// a child is taken to need whose end has not said that its asks are
+    /// whole ([`Self::asks_whole`]): it may have listeners who show more than
+    /// its own viewer does.
+    fn cap_of(&self, stream: StreamId, child: MemberIx) -> Option<LayerPolicy> {
+        if !self.asks_whole.contains(&child) {
+            return None;
+        }
+        self.layer_caps.get(&(stream, child)).copied()
+    }
+
+    /// What this node asks a parent for of `stream`: the most that its own
+    /// viewer and the listeners it passes the stream on to need (CC 5.3.3.9).
+    /// `None`: everything.
+    ///
+    /// A listener that takes the stream whole counts with its cap, one on
+    /// standby with the base layer, which is what a standby is sent. A relay
+    /// whose viewer shows a speaker small so still asks for all of it while
+    /// one listener behind it shows that speaker large.
+    pub(super) fn upstream_ask(&self, stream: StreamId) -> Option<LayerPolicy> {
+        let mut most = *self.wanted_layers.get(&stream)?;
+        if let Some(adm) = self.relays.get(&stream) {
+            for (child, role) in adm.forwarding_to() {
+                let cap = match role {
+                    Role::Primary => self.cap_of(stream, child)?,
+                    Role::Standby => LayerPolicy::BLINKING_DOT,
+                };
+                most = most.join(cap);
+            }
+        }
+        (most != LayerPolicy::UNCAPPED).then_some(most)
+    }
+
+    /// The SUBSCRIBE this node sends `parent` for `stream` in `role`. It
+    /// carries [`Self::upstream_ask`], whether or not the parent applies it,
+    /// and what the parent was asked for is kept ([`Self::reask`]): a parent
+    /// keeps the cap of the last SUBSCRIBE it admitted, in either role.
+    fn subscribe_frame(
+        &mut self,
+        stream: StreamId,
+        role: Role,
+        parent: MemberIx,
+    ) -> CallFrameOwned {
+        let layers = self.upstream_ask(stream);
+        self.asked.insert((stream, parent), layers);
         frame(
             &self.hashes,
             stream,
@@ -2121,19 +2194,22 @@ impl AlmState {
         acts.into_iter()
             .map(|a| match a {
                 SelectorAction::Subscribe { parent, role } => Outgoing {
-                    frame: self.subscribe_frame(stream, role),
+                    frame: self.subscribe_frame(stream, role, parent),
                     to: parent,
                 },
-                SelectorAction::Unsubscribe { parent } => Outgoing {
-                    frame: frame(
-                        &self.hashes,
-                        stream,
-                        &ControlMsg::Unsubscribe {
-                            subscriber: self.me,
-                        },
-                    ),
-                    to: parent,
-                },
+                SelectorAction::Unsubscribe { parent } => {
+                    self.asked.remove(&(stream, parent));
+                    Outgoing {
+                        frame: frame(
+                            &self.hashes,
+                            stream,
+                            &ControlMsg::Unsubscribe {
+                                subscriber: self.me,
+                            },
+                        ),
+                        to: parent,
+                    }
+                }
             })
             .collect()
     }
@@ -2334,9 +2410,9 @@ impl AlmState {
                 };
                 // v45 — an admitted SUBSCRIBE carries the child's layer cap
                 // (or, without one, withdraws it), for a stream this node
-                // parents.
+                // parents. It is kept whether or not this node applies caps:
+                // what this node asks its own parent for reads it too.
                 if matches!(decision, AdmitDecision::Admit { .. })
-                    && self.layer_requests
                     && (self.is_own(stream) || self.relays.contains_key(&stream))
                 {
                     let key = (stream, peer);
@@ -2483,8 +2559,9 @@ impl AlmState {
 
     /// Of `legs`, the children whose SUBSCRIBE layer cap for `stream` does
     /// not admit a chunk of `codec_id` at `layer`: this node sends them
-    /// nothing of it. Every other child is untouched. (Caps are kept only
-    /// while this node's lever is on.)
+    /// nothing of it. Every other child is untouched. Nobody is left out
+    /// while this node's lever is off, and no child whose end has not said
+    /// that its asks are whole ([`Self::cap_of`]).
     pub(super) fn layer_exclude(
         &self,
         stream: StreamId,
@@ -2492,14 +2569,13 @@ impl AlmState {
         codec_id: u8,
         layer: Layer,
     ) -> Vec<MemberIx> {
-        if self.layer_caps.is_empty() {
+        if !self.layer_requests || self.layer_caps.is_empty() {
             return Vec::new();
         }
         legs.iter()
             .filter(|l| {
-                self.layer_caps
-                    .get(&(stream, **l))
-                    .is_some_and(|cap| !layer_cap_admits(*cap, codec_id, layer))
+                self.cap_of(stream, **l)
+                    .is_some_and(|cap| !layer_cap_admits(cap, codec_id, layer))
             })
             .copied()
             .collect()
@@ -2517,10 +2593,10 @@ impl AlmState {
             .and_then(ParentSelector::last_activity_ms)
     }
 
-    /// Ask this node's parents for `stream` for at most `cap` (`None`:
-    /// everything). Kept, and carried on every SUBSCRIBE this node sends;
-    /// the current primary gets a re-SUBSCRIBE now (CC 5.3.3.4: the ask rides
-    /// the tree).
+    /// This node's own viewer takes at most `cap` of `stream` (`None`:
+    /// everything). Kept; the primary is asked again now where that changes
+    /// what this node and its listeners need together (CC 5.3.3.4: the ask
+    /// rides the tree).
     pub(super) fn request_layers(
         &mut self,
         stream: StreamId,
@@ -2534,13 +2610,29 @@ impl AlmState {
                 self.wanted_layers.remove(&stream);
             }
         }
-        let parent = self.sels.get(&stream).and_then(|s| s.primary().copied());
-        parent
-            .map(|p| Outgoing {
-                frame: self.subscribe_frame(stream, Role::Primary),
-                to: p,
+        self.reask()
+    }
+
+    /// The re-SUBSCRIBEs owed now: one to the primary of each stream that was
+    /// last asked for something other than what this node and its listeners
+    /// need ([`Self::upstream_ask`]). A listener who asks for more, or for
+    /// less, or who comes or goes, changes it; so does this node's own viewer.
+    /// Each hop asks its own parent in turn, so a change climbs the tree as far
+    /// as somebody has to send more or may send less, and no further.
+    pub(super) fn reask(&mut self) -> Vec<Outgoing> {
+        let owed: Vec<(StreamId, MemberIx)> = self
+            .sels
+            .iter()
+            .filter_map(|(stream, sel)| Some((*stream, *sel.primary()?)))
+            .filter(|(stream, parent)| {
+                self.asked.get(&(*stream, *parent)) != Some(&self.upstream_ask(*stream))
             })
-            .into_iter()
+            .collect();
+        owed.into_iter()
+            .map(|(stream, parent)| Outgoing {
+                frame: self.subscribe_frame(stream, Role::Primary, parent),
+                to: parent,
+            })
             .collect()
     }
 
@@ -3245,9 +3337,10 @@ pub struct TreeConfig {
     /// This node offers to relay other members' streams (policy: a serve
     /// seat, a metered or a constrained member sets it off).
     pub relay: bool,
-    /// This node applies its children's SUBSCRIBE layer caps (off until the
-    /// CC's carriage sentence is corrected; its own SUBSCRIBEs always carry
-    /// theirs).
+    /// This node applies its children's SUBSCRIBE layer caps (CC 5.3.3.9: "a
+    /// relay forwards only the streams and layers downstream asked for"). A
+    /// call sets it on. Its own SUBSCRIBEs carry what it and its listeners
+    /// need either way.
     pub enforce_layers: bool,
 }
 
@@ -3379,13 +3472,17 @@ pub enum TreeIn<'a> {
     Relay(bool),
     /// The service tier (§7.2).
     Tier(ServiceTier),
-    /// Ask parents for `stream` for at most `cap` (`None`: everything).
+    /// This node's viewer takes at most `cap` of `stream` (`None`:
+    /// everything).
     Layers {
         /// The stream.
         stream: StreamId,
         /// The cap.
         cap: Option<LayerPolicy>,
     },
+    /// The member's end said that what it asks for on a SUBSCRIBE is the most
+    /// that it and its listeners need ([`crate::call::wire::Carries`]).
+    AsksWhole(MemberIx),
     /// This node's own stream's backlog stamp, signed (`None`: its uplink is
     /// under the stale budget).
     OwnStamp(Option<Box<[u8; STAMP_LEN]>>),
@@ -3511,6 +3608,14 @@ impl RoomTree {
     #[allow(clippy::too_many_lines)]
     pub fn handle(&mut self, now_ms: u64, ev: TreeIn<'_>, out: &mut Vec<TreeOut>) {
         self.st.now = now_ms;
+        // What can change what this node and its listeners need of a stream: a
+        // listener's frame, one who is gone, a member who says its asks are
+        // whole, and the tick for everything else (a listener shed or expired).
+        // Media does not.
+        let asks_may_move = matches!(
+            ev,
+            TreeIn::Tick | TreeIn::Frame { .. } | TreeIn::PeerDown(_) | TreeIn::AsksWhole(_)
+        );
         match ev {
             TreeIn::Tick => {
                 self.last_tick_ms = now_ms;
@@ -3630,12 +3735,17 @@ impl RoomTree {
                 let frames = self.st.request_layers(stream, cap);
                 Self::send(out, frames);
             }
+            TreeIn::AsksWhole(m) => self.st.note_asks_whole(m),
             TreeIn::OwnStamp(f) => self.st.set_own_stamp(f),
             TreeIn::SendFailed { to, stream, frame } => {
                 if matches!(frame, CallFrameOwned::Admit(..)) {
                     self.st.on_admit_undelivered(to, stream);
                 }
             }
+        }
+        if asks_may_move {
+            let frames = self.st.reask();
+            Self::send(out, frames);
         }
         self.drain(out);
     }
@@ -6410,6 +6520,20 @@ mod tests {
         }
     }
 
+    /// `m` as a call sets its trees up: every node applies its children's caps,
+    /// and every end told the others that its asks are whole (`Carries`).
+    fn obeying(mut m: Mesh) -> Mesh {
+        for (i, n) in m.nodes.iter_mut().enumerate() {
+            n.set_layer_requests(true);
+            for (j, peer) in NAMES.iter().enumerate() {
+                if i != j {
+                    n.note_asks_whole(*peer);
+                }
+            }
+        }
+        m
+    }
+
     /// v45 — a receiver's layer cap rides its SUBSCRIBE to its parent and
     /// caps what the parent sends that child alone: A (the publisher) drops
     /// B's copies above (0, 0, 0) and sends C everything; a relay (C)
@@ -6419,12 +6543,8 @@ mod tests {
     #[test]
     fn a_subscribe_layer_cap_caps_that_child_alone() {
         const CODEC_AV1_SVC: u8 = 0x01;
-        let mut m = settled(1);
+        let mut m = obeying(settled(1));
         let sa = m.sa;
-        // The host turned the lever on everywhere (off by default).
-        for n in m.nodes.iter_mut() {
-            n.set_layer_requests(true);
-        }
         let base = Layer::BASE;
         let upper = Layer {
             spatial: 1,
@@ -6509,6 +6629,100 @@ mod tests {
         m.route(out.into_iter().map(|o| (B as usize, o)).collect());
         assert!(m.nodes[A]
             .layer_exclude(sa, &kids, CODEC_AV1_SVC, upper)
+            .is_empty());
+    }
+
+    /// What a relay asks its parent for is, on each axis, the most of its own
+    /// viewer's cap and its listeners': a listener on standby counts as the base
+    /// layer, which is what it is sent; one with no cap, or whose end never said
+    /// that its asks are whole, as everything.
+    ///
+    /// Would catch: a relay's ask that is its own viewer's cap alone; a join
+    /// that takes the least on an axis; a standby that raises the ask; the cap
+    /// of an end that may have listeners of its own taken for all it needs.
+    #[test]
+    fn a_relays_ask_is_the_most_on_each_axis_of_its_own_and_its_listeners() {
+        let mut m = obeying(settled(1));
+        let sa = m.sa;
+        let role = |m: &Mesh| m.nodes[C].relays[&sa].role_of(&B);
+        assert_eq!(
+            role(&m),
+            Some(Role::Standby),
+            "the premise: B stands by at C"
+        );
+        assert_eq!(
+            m.nodes[C].upstream_ask(sa),
+            None,
+            "its own viewer takes all"
+        );
+        let own = LayerPolicy {
+            max_spatial: 1,
+            max_temporal: 0,
+            max_quality: 0,
+        };
+        let out = m.nodes[C].request_layers(sa, Some(own));
+        assert_eq!(out.iter().map(|o| o.to).collect::<Vec<_>>(), [A]);
+        assert_eq!(
+            m.nodes[C].upstream_ask(sa),
+            Some(own),
+            "a standby is sent the base layer, which the cap holds"
+        );
+        assert!(m.nodes[C].reask().is_empty(), "asked once");
+        // B takes the whole stream from C, up to a cap of its own.
+        let theirs = LayerPolicy {
+            max_spatial: 0,
+            max_temporal: 2,
+            max_quality: 0,
+        };
+        let ask = |m: &mut Mesh, cap| {
+            let _ = deliver(
+                &mut m.nodes[C],
+                B,
+                &[subscribe_with(sa, C, Role::Primary, cap)],
+            );
+            m.nodes[C].upstream_ask(sa)
+        };
+        let both = LayerPolicy {
+            max_spatial: 1,
+            max_temporal: 2,
+            max_quality: 0,
+        };
+        assert_eq!(ask(&mut m, Some(theirs)), Some(both));
+        assert_eq!(role(&m), Some(Role::Primary), "the premise: C admitted B");
+        let out = m.nodes[C].reask();
+        assert_eq!(out.len(), 1, "one SUBSCRIBE, to the primary");
+        assert!(
+            matches!(
+                decode(&out[0].frame, C),
+                Ok(WireFrame::Control(ControlFrame {
+                    msg: ControlMsg::Subscribe(SubscribeRequest {
+                        role: Role::Primary,
+                        layers: Some(l),
+                        ..
+                    }),
+                    ..
+                })) if l == both
+            ),
+            "it carries the most on each axis"
+        );
+        // A listener with no cap takes everything, and so C asks for it.
+        assert_eq!(ask(&mut m, None), None);
+        // A new link to B: what B's end said of its asks holds no longer, and
+        // its cap is not taken for all that is needed behind it.
+        assert_eq!(ask(&mut m, Some(theirs)), Some(both));
+        m.nodes[C].on_peer_up(B);
+        assert_eq!(m.nodes[C].upstream_ask(sa), None);
+        assert!(m.nodes[C]
+            .layer_exclude(
+                sa,
+                &[A, B],
+                0x01,
+                Layer {
+                    spatial: 1,
+                    temporal: 0,
+                    quality: 0
+                }
+            )
             .is_empty());
     }
 

@@ -168,7 +168,12 @@ A 48 node and a 47 node work together. Nothing that a 47 node reads has changed.
   before. This word is needed because 47.10.0 and older accept every stream and read none, without an
   error.
 - **`Carries`** of a call has one more byte after its two numbers, which an older node ignores. Its
-  first bit says "I read pictures as streams".
+  first bit says "I read pictures as streams". Its second bit says "the layers I ask for on a
+  SUBSCRIBE are the most that I and those I pass the stream on to need". A node sends an end that
+  said so only the layers it asked for, and a relay counts the ask of such a listener when it asks
+  its own parent. An end that did not say so, which is every node up to 47.11.2, is sent all the
+  layers as before and counts as needing all of them: its ask covers only its own viewer, and a
+  parent that obeyed it would starve whoever takes the stream from it.
 - **`LooksAt`**, call control kind `0x0D`, tells the end a stream comes from that this viewer looks at
   it. It goes on the link's sealed channel to that end and to nobody else.
 - A stream names what it is in its own sealed first bytes: `CBST` (a file's pieces), `CFRS` (a link's

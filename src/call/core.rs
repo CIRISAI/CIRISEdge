@@ -1181,7 +1181,7 @@ impl CallCore {
             tree: RoomTree::new(
                 TreeConfig {
                     relay: start.relay,
-                    enforce_layers: false,
+                    enforce_layers: true,
                 },
                 0,
                 seed,
@@ -1218,7 +1218,7 @@ impl CallCore {
         core.tree = RoomTree::new(
             TreeConfig {
                 relay: start.relay,
-                enforce_layers: false,
+                enforce_layers: true,
             },
             core.me_ix,
             seed,
@@ -2635,6 +2635,9 @@ impl CallCore {
                     most: size(LARGE_FRAME_BUDGET),
                     others: size(others),
                     pictures: self.read_pictures,
+                    // What this node asks a parent for is always the most that it
+                    // and its listeners need (`AlmState::upstream_ask`).
+                    whole_asks: true,
                 }
                 .encode();
                 out.push(CoreOut::Control { to: *m, bytes });
@@ -2695,7 +2698,7 @@ impl CallCore {
         out.push(CoreOut::Control { to, bytes });
     }
 
-    fn on_carries(&mut self, from: MemberIx, c: Carries, out: &mut Vec<CoreOut>) {
+    fn on_carries(&mut self, now_ms: u64, from: MemberIx, c: Carries, out: &mut Vec<CoreOut>) {
         let Some(leg) = self.legs.get_mut(&from) else {
             self.bump("call_no_link", out);
             return;
@@ -2716,6 +2719,11 @@ impl CallCore {
         }
         self.note_carries(out);
         self.note_looks(out);
+        // Said once, it holds while the links to it stand: the tree forgets it
+        // with them.
+        if c.whole_asks {
+            self.feed_tree(now_ms, TreeIn::AsksWhole(from), out);
+        }
     }
 
     fn on_control(&mut self, now_ms: u64, from: MemberIx, bytes: &[u8], out: &mut Vec<CoreOut>) {
@@ -2749,7 +2757,7 @@ impl CallCore {
         }
         if let Some(c) = Carries::decode(bytes) {
             match c {
-                Ok(c) => self.on_carries(from, c, out),
+                Ok(c) => self.on_carries(now_ms, from, c, out),
                 Err(e) => self.bump(e.token(), out),
             }
             return;

@@ -18,6 +18,15 @@ use crate::load_ladder::ServiceTier;
 
 const WALL0: u64 = 1_000_000_000;
 const CHUNK_BYTES: u64 = 300;
+/// What [`Room::chunk`] seals: the codec and the cell of a chunk of sound.
+const SOUND: (u8, Layer) = (0x04, Layer::BASE);
+/// A picture in layers (AV1 SVC), and the layer above its base.
+const CODEC_AV1_SVC: u8 = 0x01;
+const UPPER: Layer = Layer {
+    spatial: 1,
+    temporal: 0,
+    quality: 0,
+};
 
 fn sid(b: u8) -> StreamId {
     StreamId([b; 32])
@@ -65,6 +74,11 @@ pub(super) struct Room {
     /// The non-frame, non-chunk actions each node returned.
     pub other: Vec<(usize, TreeOut)>,
     seq: BTreeMap<StreamId, u64>,
+    /// The codec and layer of each chunk that is not sound, by stream and seq.
+    kinds: BTreeMap<(StreamId, u64), (u8, Layer)>,
+    /// How many chunks reached each member, by stream and layer
+    /// `(spatial, temporal, quality)`.
+    pub got: BTreeMap<(usize, StreamId, (u8, u8, u8)), u64>,
 }
 
 impl Room {
@@ -94,7 +108,8 @@ impl Room {
                 RoomTree::new(
                     TreeConfig {
                         relay: relays.contains(&i),
-                        enforce_layers: false,
+                        // What a call sets (`CallCore`).
+                        enforce_layers: true,
                     },
                     ix(i),
                     100 + i as u64,
@@ -117,6 +132,8 @@ impl Room {
             sent: Vec::new(),
             other: Vec::new(),
             seq: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+            got: BTreeMap::new(),
         }
     }
 
@@ -207,14 +224,15 @@ impl Room {
                 }
                 Work::Out(at, TreeOut::OwnTargets { stream, to }, _) => {
                     let seq = self.seq.get(&stream).copied().unwrap_or(0);
+                    let (codec, layer) = self.kind_of(stream, seq);
                     for t in to {
                         q.push_back(Work::Chunk {
                             to: t as usize,
                             from: at,
                             stream,
                             seq,
-                            codec: 0x04,
-                            layer: Layer::BASE,
+                            codec,
+                            layer,
                             src: WALL0 + self.now - self.late.get(&at).copied().unwrap_or(0),
                         });
                     }
@@ -230,14 +248,15 @@ impl Room {
                     },
                     src,
                 ) => {
+                    let (codec, layer) = self.kind_of(stream, seq);
                     for t in to {
                         q.push_back(Work::Chunk {
                             to: t as usize,
                             from: at,
                             stream,
                             seq,
-                            codec: 0x04,
-                            layer: Layer::BASE,
+                            codec,
+                            layer,
                             src,
                         });
                     }
@@ -255,6 +274,8 @@ impl Room {
                     if !self.up(from, to) {
                         continue;
                     }
+                    let cell = (layer.spatial, layer.temporal, layer.quality);
+                    *self.got.entry((to, stream, cell)).or_insert(0) += 1;
                     // The sender's egress meter sees what it sent, and the
                     // link confirms it (a clean path).
                     let mut sink = Vec::new();
@@ -295,17 +316,36 @@ impl Room {
 
     /// Member `i` seals one chunk of `stream` and the trees carry it on.
     pub fn chunk(&mut self, i: usize, stream: StreamId) {
+        self.chunk_as(i, stream, SOUND.0, SOUND.1);
+    }
+
+    /// Member `i` seals one chunk of `stream`, of `codec` at `layer`, and the
+    /// trees carry it on: each hop learns the codec and the layer with it.
+    pub fn chunk_as(&mut self, i: usize, stream: StreamId, codec: u8, layer: Layer) {
         let seq = self.seq.entry(stream).or_insert(0);
         *seq += 1;
+        if (codec, layer) != SOUND {
+            self.kinds.insert((stream, *seq), (codec, layer));
+        }
         self.event(
             i,
             TreeIn::OwnChunk {
                 stream,
                 bytes: CHUNK_BYTES,
-                codec_id: 0x04,
-                layer: Layer::BASE,
+                codec_id: codec,
+                layer,
             },
         );
+    }
+
+    fn kind_of(&self, stream: StreamId, seq: u64) -> (u8, Layer) {
+        self.kinds.get(&(stream, seq)).copied().unwrap_or(SOUND)
+    }
+
+    /// How many chunks of `stream` at `layer` have reached member `i`.
+    pub fn got_at(&self, i: usize, stream: StreamId, layer: Layer) -> u64 {
+        let cell = (layer.spatial, layer.temporal, layer.quality);
+        self.got.get(&(i, stream, cell)).copied().unwrap_or(0)
     }
 
     /// One watch tick on every live member, at `now`.
@@ -1027,4 +1067,222 @@ fn a_capped_publishers_children_move_themselves_and_come_back() {
             .count();
         assert!(changes <= 2, "member {m} changed primary {changes} times");
     }
+}
+
+// ─── what a listener asks for (CC 5.3.3.9) ─────────────────────
+
+/// `ms` of P's picture in two layers: every 50 ms member 0 seals a chunk of
+/// the base layer and one of the layer above; every 250 ms the trees tick.
+/// Returns how many of each it sealed.
+fn run_layers(r: &mut Room, ms: u64, sp: StreamId) -> u64 {
+    let (end, mut sealed) = (r.now + ms, 0);
+    while r.now < end {
+        for _ in 0..4 {
+            r.now += 50;
+            r.chunk_as(0, sp, CODEC_AV1_SVC, Layer::BASE);
+            r.chunk_as(0, sp, CODEC_AV1_SVC, UPPER);
+            sealed += 1;
+        }
+        r.now += 50;
+        r.tick();
+    }
+    sealed
+}
+
+/// 0 = P publishes a picture in two layers, 1 = R relays it, 2 = L has no link
+/// to P and takes it from R. `said` are the ends that told the other end of a
+/// link that their asks are whole, `(who hears it, who said it)`, as the call
+/// core hands it on from `Carries`.
+fn layered_chain(said: &[(usize, usize)]) -> (Room, StreamId) {
+    let mut r = Room::unlinked(3, &[1]);
+    r.link(0, 1);
+    r.link(1, 2);
+    let sp = r.publish(0);
+    for &(hears, says) in said {
+        r.event(hears, TreeIn::AsksWhole(ix(says)));
+    }
+    run_layers(&mut r, 12_000, sp);
+    assert_eq!(r.primary(1, sp), Some(0), "the premise: R takes it from P");
+    assert_eq!(r.primary(2, sp), Some(1), "the premise: L takes it from R");
+    (r, sp)
+}
+
+/// The cap of the last SUBSCRIBE `from` sent `to` for `stream` (`None`:
+/// everything), and how many it sent.
+fn asks(r: &Room, from: usize, to: usize, stream: StreamId) -> (Option<LayerPolicy>, usize) {
+    let all: Vec<LayerPolicy> = r
+        .frames(from, to)
+        .into_iter()
+        .filter_map(|(_, f)| match f {
+            CallFrameOwned::Subscribe(s) if s.stream == stream => Some(LayerPolicy {
+                max_spatial: s.max_spatial,
+                max_temporal: s.max_temporal,
+                max_quality: s.max_quality,
+            }),
+            _ => None,
+        })
+        .collect();
+    let last = all.last().copied().filter(|l| *l != LayerPolicy::UNCAPPED);
+    (last, all.len())
+}
+
+/// **A relay asks for the most that it and its listeners need** (CC 5.3.3.9:
+/// "a relay forwards only the streams and layers downstream asked for"). R's
+/// viewer shows P small; L, behind R, shows P large. R keeps asking P for the
+/// whole picture and L misses nothing. When L shows P small too, P sends R
+/// nothing above the base layer; when L shows it large again, or leaves, what
+/// R asks P for follows, one SUBSCRIBE a change.
+///
+/// Would catch: a relay that asks its parent for what its own viewer shows (a
+/// parent that obeys starves the listener behind it); one that does not ask
+/// again when a listener changes its mind or goes; one that asks again every
+/// tick.
+#[test]
+fn a_relay_asks_for_the_most_that_it_and_its_listeners_need() {
+    let (mut r, sp) = layered_chain(&[(0, 1), (1, 0), (1, 2), (2, 1)]);
+    let dot = Some(LayerPolicy::BLINKING_DOT);
+    let upper = |r: &Room| [r.got_at(1, sp, UPPER), r.got_at(2, sp, UPPER)];
+    let base = |r: &Room| [r.got_at(1, sp, Layer::BASE), r.got_at(2, sp, Layer::BASE)];
+    assert!(
+        upper(&r).iter().all(|n| *n > 0),
+        "the premise: both layers reach both"
+    );
+
+    // R's viewer shows P small. L never said a cap: it shows P large.
+    let (u, b, (_, sent)) = (upper(&r), base(&r), asks(&r, 1, 0, sp));
+    r.event(
+        1,
+        TreeIn::Layers {
+            stream: sp,
+            cap: dot,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(
+        asks(&r, 1, 0, sp),
+        (None, sent),
+        "R asks P for nothing less"
+    );
+    assert_eq!(
+        upper(&r),
+        [u[0] + n, u[1] + n],
+        "L misses nothing of the layer above"
+    );
+    assert_eq!(base(&r), [b[0] + n, b[1] + n]);
+
+    // L shows P small too: nobody behind R shows more than the base layer.
+    let (u, b) = (upper(&r), base(&r));
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: dot,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(
+        asks(&r, 1, 0, sp),
+        (dot, sent + 1),
+        "R asked P once, for the base layer"
+    );
+    assert_eq!(
+        upper(&r),
+        u,
+        "P sends R nothing above the base layer, and R sends L none"
+    );
+    assert_eq!(
+        base(&r),
+        [b[0] + n, b[1] + n],
+        "the base layer is whole at both"
+    );
+
+    // L shows P large again: the ask climbs both hops before the next chunk.
+    let u = upper(&r);
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: None,
+        },
+    );
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp), (None, sent + 2));
+    assert_eq!(
+        upper(&r),
+        [u[0] + n, u[1] + n],
+        "L misses nothing from the first chunk on"
+    );
+
+    // L is gone: R's own viewer is all that is left, and it shows P small.
+    let u = upper(&r);
+    r.unlink(1, 2);
+    run_layers(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp), (dot, sent + 3));
+    assert_eq!(upper(&r), u, "P sends R nothing above the base layer");
+}
+
+/// **Only a whole ask is obeyed, and only a whole ask is passed up.** A node up
+/// to 47.11.2 asks for what its own viewer shows and may have listeners who
+/// show more, so its cap is neither applied nor taken for what it needs. Both
+/// viewers show P small. While nobody said that its asks are whole, every
+/// layer still goes everywhere, as before this build. Once L said so to R, R
+/// sends L the base layer and asks P for the base layer; P, which R told
+/// nothing, still sends R all of it. Once R said so to P, P sends R the base
+/// layer.
+///
+/// Would catch: a cap applied to an end that never said its asks are whole; a
+/// relay that takes such an end's cap for all that is needed behind it; a cap
+/// dropped because it came before the word.
+#[test]
+fn only_a_whole_ask_is_obeyed_or_passed_up() {
+    let (mut r, sp) = layered_chain(&[]);
+    let dot = Some(LayerPolicy::BLINKING_DOT);
+    let upper = |r: &Room| [r.got_at(1, sp, UPPER), r.got_at(2, sp, UPPER)];
+    r.event(
+        2,
+        TreeIn::Layers {
+            stream: sp,
+            cap: dot,
+        },
+    );
+    r.event(
+        1,
+        TreeIn::Layers {
+            stream: sp,
+            cap: dot,
+        },
+    );
+    assert_eq!(
+        asks(&r, 2, 1, sp).0,
+        dot,
+        "the premise: L's SUBSCRIBE carries its cap"
+    );
+
+    let u = upper(&r);
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp).0, None, "R takes L to need everything");
+    assert_eq!(upper(&r), [u[0] + n, u[1] + n], "nobody is capped");
+
+    // L's end says its asks are whole: the cap R kept is applied and passed up.
+    let u = upper(&r);
+    r.event(1, TreeIn::AsksWhole(ix(2)));
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(asks(&r, 1, 0, sp).0, dot, "R asks P for the base layer");
+    assert_eq!(upper(&r), [u[0] + n, u[1]], "R caps L; P does not cap R");
+
+    // R's end says it to P: the cap P kept is applied.
+    let u = upper(&r);
+    r.event(0, TreeIn::AsksWhole(ix(1)));
+    run_layers(&mut r, 5_000, sp);
+    assert_eq!(upper(&r), u, "P sends R nothing above the base layer");
+
+    // A new link to R: what R said on the old one holds no longer.
+    let u = upper(&r);
+    r.event(0, TreeIn::PeerUp(ix(1)));
+    let n = run_layers(&mut r, 5_000, sp);
+    assert_eq!(
+        upper(&r)[0],
+        u[0] + n,
+        "P sends R all of it until R says it again"
+    );
 }
