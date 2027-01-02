@@ -13,7 +13,7 @@ check of its own fails.
 chooses shown in full. Which structure keeps every cost one device pays independent of the number
 of people, when the only thing all devices share is what the kernel gives them identically?
 
-**Sources, in order of authority:** CIRISConstitution `rc26`: CC 5.3.3.3 (the presence frame),
+**Sources, in order of authority:** CIRISConstitution `v1.0-rc25`: CC 5.3.3.3 (the presence frame),
 CC 5.3.3.5 (the binding), CC 5.3.3.9 (layered multipath, the presence floor, "a receiver subscribes
 the senders it chooses"), CC 6.1.6 (the relay tree as a function of signed inputs), and its model
 `formal/alm`. CIRISKernel `kernel/KERNEL.md` sections 1, 7 and 8. In this repository

@@ -49,7 +49,7 @@ DIRECT_DATAGRAM = 1_297         # the same at MTU 1,400 (src/mesh/rns.rs DIRECT_
 PART_OVERHEAD = 15              # src/call/parts.rs PART_OVERHEAD, the first sending (4 fewer than a repeat)
 LARGE_FRAME_BUDGET = 8 * 1024   # src/call/wire.rs LARGE_FRAME_BUDGET: one chunk, one signature
 
-# Given: presence (CIRISConstitution rc26, CC 5.3.3.3 and CC 5.3.3.9)
+# Given: presence (CIRISConstitution v1.0-rc25, CC 5.3.3.3 and CC 5.3.3.9)
 PRESENCE_FRAME = 176            # CC 5.3.3.3: 48 bytes of palette + 128 of pixels, 16 x 16 in 16 colours
 PRESENCE_PIXELS = 16 * 16
 PRESENCE_MIN_EVERY_S = 5        # CC 5.3.3.9: a frame at least once every 5 seconds
