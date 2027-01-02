@@ -215,12 +215,13 @@ name = "transport_reticulum_loopback"
 harness = false
 required-features = ["transport-reticulum"]
 
-# NOT FOR A RELEASE. The link-stream seal (`ciris_crypto::transit::link_stream`, CC 5.3.3.10 E1) is in no CIRISVerify
-# tag yet. Until it is, the crypto crate is built from the commit 4c53faae of CIRISVerify's own branch
-# `feat/link-stream-seal`, which is its v27.5.0 with the seal. Cargo takes no patch from the repository it patches, so
-# that same commit lies on the branch `deps/cirisverify-27.5.0-link-stream-seal` of emooreatx/CIRISEdge. A patch counts
-# only at the root of a build: a host that builds Edge repeats this section. Remove it with the CIRISVerify pin that
-# carries the seal (27.6.0).
+# NOT FOR A RELEASE. The link-stream seal (`ciris_crypto::transit::link_stream`, CC 5.3.3.10 E1) is in CIRISVerify
+# v27.6.0. Edge's three pins move to that tag together with persist's: persist v63.11.0 pins v27.4.1, and two tags in
+# one build make two copies of the key types that Edge and persist share. Until then the crypto crate is built from
+# the commit 4c53faae of CIRISVerify, which has this crate byte for byte as the tag has it. Cargo takes no patch from
+# the repository it patches, so that commit lies on the branch `deps/cirisverify-27.5.0-link-stream-seal` of
+# emooreatx/CIRISEdge. A patch counts only at the root of a build: a host that builds Edge repeats this section.
+# Remove it with the move to v27.6.0.
 [patch."https://github.com/CIRISAI/CIRISVerify"]
 ciris-crypto = { git = "https://github.com/emooreatx/CIRISEdge", rev = "4c53faaea8e766ca9d20636b8112c0e54ba3e8d6" }
 

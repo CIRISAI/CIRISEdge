@@ -20,6 +20,13 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
 - The refactor is in `CIRISAI/CIRISEdge` as the branch `next/48`.
 - The stream seal follows the plan on CIRISAI/leviculum#137 (its comment of 2027-01-01): the key that a node gives its
   carrier covers every packet of the link, and no longer the packets of streams alone.
+- **Direct paths with nodes of the 47 line stay, for a time.** The Constitution's text allows no address for a direct path
+  before the carrier seals under the carrier key, with no clause for an older peer (CIRISConstitution#339). Edge 48 keeps
+  them with 47 nodes so that links with agents already released are not broken, back to Edge 47.7.0 (the agent release
+  3.1.1, through CIRISServer 0.7.7). It is a listed difference from the text, and the release notes name it. **It ends once
+  every platform has a release with the refactor out**; `src/mesh/direct.rs` carries the TODO.
+- The findings that were kept out of public text are issues now, and every item of this page has one. What Edge 48 waits
+  for is CIRISEdge#1320; the owner's open decisions are CIRISEdge#1311.
 
 **Where it lives now**
 
@@ -34,13 +41,17 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
 - CIRISVerify has it on a branch of its own, `feat/link-stream-seal` (4c53faae: its v27.5.0 with the seal), under the names of
   the plan: `link_carrier_key`, `CIRIS-E1-LINK-CARRIER-V1`. Edge builds `ciris-crypto` from that commit. Cargo takes no patch
   from the repository it patches, so the same commit lies on the fork's `deps/` branch above.
-- CIRISVerify releases it as 27.6.0 when three things hold: its own checks pass, Edge's suite passes on that commit, and the
-  Constitution has ruled on the text of CC 5.3.3.10. Then Edge's three CIRISVerify pins move to the tag and the `[patch]` goes.
+- **CIRISVerify tagged it as v27.6.0** (b3156d23), after the Constitution ruled on the text and on the label
+  (CIRISConstitution#339, on its branch `rc26`). Between 4c53faae and the tag only version files, documents and the
+  registration script differ: the crypto crate is the same byte for byte.
+- Edge's three CIRISVerify pins move to the tag **together with Persist's**, and the `[patch]` goes then. Persist v63.11.0
+  and its branch for 64 pin v27.4.1, and two tags in one build make two copies of the key types both share.
 - Until then a host that builds Edge repeats the `[patch]` in its own `Cargo.toml`: a patch counts only at the root of a
-  build. CIRISServer's release gate refuses that, so the Server waits for the tag as Edge does.
+  build. CIRISServer's release gate refuses that.
 - Edge's own part waits for leviculum `0.36.0+ciris.7`, where `set_host_key` returns at once: give the key with it where
   `set_bulk_key` is called today; with a 48 node (one that said `CSTR`) no direct path and no stream before the link says
-  `seals()`; a 47 node as today; no `links_need_host_key()` yet. Two tests are promised to CIRISVerify: streams wait for
+  `seals()`; a 47 node (one that answered `CSTR` with `no_handler`, under the per-frame seal) as today; a peer that has
+  said neither gets no direct path, however long it is silent; no `links_need_host_key()` yet. Two tests are promised to CIRISVerify: streams wait for
   `seals()`, and a session's seal is made once (CIRISEdge#1295).
 
 **Persist**

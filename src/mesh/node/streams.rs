@@ -387,6 +387,10 @@ async fn probe(sh: Arc<Shared>, link: LinkHandle) {
                 return;
             }
             // An older node. Final for this link's life.
+            // TODO(#1295): `no_handler` is also what marks a peer of the 47
+            // line, which keeps its direct path without the carrier key for
+            // now (`mesh::direct`, "Peers of the 47 line"). Drop that support
+            // once every platform has a release with the refactor out.
             Ok((Status::Refused(name), _))
                 if name == NO_HANDLER || name == STREAMS_REFUSED_VERSION =>
             {
