@@ -53,6 +53,23 @@
 //! - **D12** A closed link is forgotten, with one free release per base window.
 //! - **D18** Bounds: peers, links, held requests, one retry per peer.
 //!
+//! # Peers of the 47 line (temporary)
+//!
+//! CC 5.3.3.10 allows no address for a direct path before the carrier seals
+//! what it sends under the carrier key, and has no clause for an older peer.
+//! No node of the 47 line gives that key. Direct paths with such a peer stay
+//! as they were all the same, so that links with agents already released are
+//! not broken, back to Edge 47.7.0 (the agent release 3.1.1). The owner
+//! decided it on 2027-01-01, as a listed difference from the text. An older
+//! peer is one that answered the streams statement `no_handler`, under the
+//! per-frame seal (`mesh::node::streams`); silence and a timeout say nothing.
+//!
+//! TODO(#1295): drop this support once every platform has a release with the
+//! refactor (Edge 48) out. Then no direct path is proposed or accepted on a
+//! link whose carrier does not seal under the carrier key, whoever the peer
+//! is; the carrier's `links_need_host_key()` is on; and a link whose far end
+//! gives no key is closed.
+//!
 //! # Models
 //!
 //! `PunchTrust` (`NoEscalationWhileFalse`, `NoProposalWhileAnonymous`,
