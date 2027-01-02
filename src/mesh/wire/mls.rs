@@ -325,6 +325,10 @@ pub const MLS_SENDS_RELEASED: &str = "mls_sends_released";
 const MLS_DOOR_PASSES: usize = 4;
 /// A round's pass ran again because the leaf door read what it had not.
 pub const MLS_DOOR_PASS_AGAIN: &str = "mls_door_pass_again";
+/// A round's passes ran out and the leaf door had read something that no
+/// pass has used: the room is read again at the next round, whether the
+/// store changes or not.
+pub const MLS_DOOR_ROUND_AGAIN: &str = "mls_door_round_again";
 
 /// The sealed-store namespaces the runtime keeps (beside the groups' own).
 const NS_LEAF: &str = "mls/__wire__/leaf";
@@ -725,6 +729,12 @@ struct RoomRt {
     /// The call whose duties are in this room's duty fields now (`calls::Duty`);
     /// `None`: the chat group's are.
     driving: Option<CallId>,
+    /// A round's passes ran out after the leaf door had read something that no
+    /// pass has used: the next round reads this room, whether the store changed
+    /// or not. A row that waits for a leaf is fed again only by a round that
+    /// reads, and for somebody alone at the door no other row comes
+    /// (CIRISEdge#1327).
+    door_owes: bool,
 }
 
 impl RoomRt {
@@ -1306,7 +1316,7 @@ impl MlsWire {
             .rooms
             .iter()
             .filter(|(_, r)| r.seat.is_some())
-            .filter(|(_, r)| reads || r.due(now_patience, now_world))
+            .filter(|(_, r)| reads || r.door_owes || r.due(now_patience, now_world))
             .map(|(k, r)| (std::cmp::Reverse(r.last_call), r.seat_no, k.clone()))
             .collect();
         // Where not every room has its turn at once (the pools), the one with the
@@ -1325,10 +1335,25 @@ impl MlsWire {
             // runs again when that read anything, at most MLS_DOOR_PASSES times,
             // so a leaf the door had not read costs a pass, not a tick. One room
             // after the other: the key of a call waits for no other room (#1278).
+            //
+            // Where the passes run out and the door has read something more,
+            // the room is owed a round that reads (`RoomRt::door_owes`).
+            let owed = rt
+                .rooms
+                .get_mut(room)
+                .is_some_and(|r| std::mem::take(&mut r.door_owes));
+            let reads = reads || owed;
             for pass in 0..MLS_DOOR_PASSES {
                 self.room_pass(&mut rt, room, now_patience, now_world, reads)
                     .await;
-                if pass + 1 == MLS_DOOR_PASSES || !self.cfg.door.prime().await {
+                if !self.cfg.door.prime().await {
+                    break;
+                }
+                if pass + 1 == MLS_DOOR_PASSES {
+                    if let Some(r) = rt.rooms.get_mut(room) {
+                        r.door_owes = true;
+                    }
+                    self.bump(MLS_DOOR_ROUND_AGAIN);
                     break;
                 }
                 self.bump(MLS_DOOR_PASS_AGAIN);

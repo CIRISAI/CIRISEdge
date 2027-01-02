@@ -1103,6 +1103,7 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `mls_commit_wants_vouch` | `src/mesh/wire/mls.rs` |
 | `mls_door_pass_again` | `src/mesh/wire/mls.rs` |
 | `mls_door_read_unavailable` | `src/rooms/mls/store_door.rs` |
+| `mls_door_round_again` | `src/mesh/wire/mls.rs` |
 | `mls_ended_leaf_removed` | `src/mesh/wire/mls_ends.rs` |
 | `mls_external_commit_refused` | `src/mesh/wire/mls.rs` |
 | `mls_failed_key_package_evicted` | `src/mesh/wire/mls.rs` |
@@ -1297,4 +1298,4 @@ accord counters; for the rest, the file named here defines the token beside its 
 | `seal_v1_refused` | `src/mesh/seal.rs` |
 | `seal_version_unsupported` | `src/mesh/seal.rs` |
 
-1288 tokens.
+1289 tokens.

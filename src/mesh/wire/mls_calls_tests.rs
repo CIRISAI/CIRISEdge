@@ -1486,6 +1486,162 @@ async fn call_the_key_waits_for_no_other_room() {
     assert_eq!(seen[0], seen[1]);
 }
 
+/// **Somebody who comes into a call is let in by the round that reads its Welcome, whatever
+/// the size of the call.** The call has 6, 15 or 49 people in it and one more comes. The door
+/// of the one who comes has read no leaf of the call yet, so every leaf of the Welcome's tree
+/// is a vouch it has to read. One round reads the Welcome and no row follows it: the one who
+/// comes is in the call, and the round made the same number of passes for each size.
+///
+/// Would catch: a Welcome whose tree is checked up to the first leaf the door has not read.
+/// The door then reads one vouch between two passes, a round has four passes, and whoever
+/// came as the seventh or later held the Welcome and was not in the call until they pressed
+/// again, 60 s later (CIRISEdge#1327).
+#[tokio::test]
+async fn call_a_welcome_of_any_size_is_read_in_one_round() {
+    let mut passes = Vec::new();
+    for leaves in [7usize, 16, 50] {
+        let w = world();
+        let names: Vec<String> = (0..leaves - 1).map(|i| format!("m{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (last, first) = names.split_last().unwrap();
+        let (a, _va, _others) = in_call(&w, first).await;
+        let mut seats = vec!["alice"];
+        seats.extend(&names);
+        w.seat_devices(&seats);
+        let j = device(&w, last).await;
+        let vj = j.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        // From here the door has read nothing, as the door of a device that is new to the
+        // call: it answers each leaf with a wait and reads it between two passes.
+        w.door.read_late(|| {});
+        a.wire
+            .call_add(&room(), &CALL, member_of(last), last, 20_000)
+            .await
+            .unwrap();
+        a.tick(20_000).await;
+        let before = j.wire.counted(MLS_DOOR_PASS_AGAIN);
+        j.tick(20_000).await;
+        assert_eq!(
+            vj.borrow().state,
+            CallGroupState::In,
+            "a tree of {leaves} leaves, in the round that read its Welcome"
+        );
+        assert_eq!(vj.borrow().leaves.len(), leaves);
+        passes.push(j.wire.counted(MLS_DOOR_PASS_AGAIN) - before);
+    }
+    println!("passes again in the round that read a Welcome of 7, 16 and 50 leaves: {passes:?}");
+    assert!(
+        passes.iter().all(|p| *p == passes[0]),
+        "the passes grow with the tree: {passes:?}"
+    );
+}
+
+/// **A Commit that lets many in is read in one round by those already in the call.** Two are
+/// in a call and eight more are let in by one Commit. The door of the one who reads it has
+/// read none of their leaves. One round reads the Commit, and the reader holds the call's
+/// next key.
+///
+/// Would catch: a Commit whose new leaves are checked up to the first one the door has not
+/// read: a pass for each person let in, of the four a round has (CIRISEdge#1327).
+#[tokio::test]
+async fn call_a_commit_that_lets_many_in_is_read_in_one_round() {
+    let w = world();
+    let (a, va, others) = in_call(&w, &["bob"]).await;
+    let (b, vb) = &others[0];
+    let more = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+    let mut seats = vec!["alice", "bob"];
+    seats.extend(more);
+    w.seat_devices(&seats);
+    let mut nodes = Vec::new();
+    for name in more {
+        let n = device(&w, name).await;
+        n.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        a.wire
+            .call_add(&room(), &CALL, member_of(name), name, 20_000)
+            .await
+            .unwrap();
+        nodes.push(n);
+    }
+    let before = va.borrow().epoch;
+    a.tick(20_000).await;
+    let head = va.borrow().epoch;
+    assert_eq!(
+        head,
+        before + 1,
+        "the premise: one Commit lets all eight in"
+    );
+    assert_eq!(va.borrow().leaves.len(), 10);
+    w.door.read_late(|| {});
+    b.tick(20_000).await;
+    assert_eq!(vb.borrow().epoch, head, "in the round that read it");
+    assert!(call_key(vb, head).is_some(), "with its key");
+}
+
+/// **A device that is several Commits behind catches up with no new row.** Six people come
+/// into a call one after the other, a Commit each, and one device reads none of them
+/// meanwhile. Its door has read none of their leaves. Each Commit can be judged only after
+/// the one before it is applied, so each costs a pass, and a round has four. The round that
+/// reads does not reach the last Commit. No row follows. The timer's rounds alone bring the
+/// device to the call's last key.
+///
+/// Would catch: a round whose passes ran out while the door went on reading, and nothing
+/// that said the room is due again. A Commit that waits for a leaf is fed again only by a
+/// round that reads, and that round came with the next row: for the last one to come into a
+/// call there is none (CIRISEdge#1327).
+#[tokio::test]
+async fn call_a_device_many_commits_behind_catches_up_with_no_new_row() {
+    let w = world();
+    let (a, va, others) = in_call(&w, &["bob"]).await;
+    let (b, vb) = &others[0];
+    let more = ["m0", "m1", "m2", "m3", "m4", "m5"];
+    let mut seats = vec!["alice", "bob"];
+    seats.extend(more);
+    w.seat_devices(&seats);
+    let mut nodes = Vec::new();
+    for (i, name) in more.iter().enumerate() {
+        let n = device(&w, name).await;
+        n.wire.enter_call(&room(), CALL, NOW).await.unwrap();
+        // A Commit made for somebody who comes takes everybody who has asked by then, and
+        // comes no sooner than the call's spacing after the one before it: ten seconds
+        // apart, each has a Commit of their own. The second round reads it back.
+        let at = 20_000 + 10_000 * u64::try_from(i).unwrap();
+        a.wire
+            .call_add(&room(), &CALL, member_of(name), name, at)
+            .await
+            .unwrap();
+        a.tick(at).await;
+        a.tick(at).await;
+        nodes.push(n);
+    }
+    let head = va.borrow().epoch;
+    assert_eq!(va.borrow().leaves.len(), 8, "all six are in");
+    let behind = head - vb.borrow().epoch;
+    assert!(
+        behind >= 5,
+        "more Commits than a round has passes: {behind}"
+    );
+    w.door.read_late(|| {});
+    b.tick(100_000).await;
+    let reached = vb.borrow().epoch;
+    assert!(reached < head, "the premise: one round does not reach it");
+    assert_eq!(b.wire.counted(MLS_DOOR_ROUND_AGAIN), 1, "the room is owed");
+    // No row comes. The timer's rounds read the room that is owed.
+    let mut rounds = 0;
+    while vb.borrow().epoch < head && rounds < 4 {
+        b.wire.on_timer(100_000, NOW).await;
+        rounds += 1;
+    }
+    assert_eq!(
+        vb.borrow().epoch,
+        head,
+        "after {rounds} rounds of the timer, from {reached}"
+    );
+    assert!(call_key(vb, head).is_some(), "with its key");
+    // A room that is owed nothing is not read by the timer.
+    let before = w.reads();
+    b.wire.on_timer(100_000, NOW).await;
+    assert_eq!(w.reads(), before, "nothing owed, nothing read");
+}
+
 /// The store reads a round makes for a running call do not grow with the calls the
 /// room has had: after 1, 5 and 20 finished ones each device makes the same.
 ///

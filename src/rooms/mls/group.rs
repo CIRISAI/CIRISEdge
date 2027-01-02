@@ -1414,6 +1414,45 @@ fn check_door_leaf(
     )
 }
 
+/// The door's answers for the leaves of one row. Every leaf is asked before
+/// a wait is answered: a door that reads the store notes each vouch it has
+/// not read and reads them all before the next pass
+/// ([`LeafDoorPort::prime`]), so a row of any number of leaves costs one
+/// pass. A refusal ends the row at once, as before.
+///
+/// Where the first leaf that waits ended the row, the door noted that one
+/// vouch and read it, and the next pass met the next leaf: a pass for each
+/// leaf, of the four a round has. Whoever came into a new call as the
+/// seventh or later held its Welcome and was not let in (CIRISEdge#1327).
+#[derive(Default)]
+struct LeavesAsked {
+    waits: bool,
+}
+
+impl LeavesAsked {
+    /// One leaf's answer: a wait is kept for [`Self::done`], anything else
+    /// is the row's answer now.
+    fn ask<T>(&mut self, answer: Result<T, RoomGroupError>) -> Result<(), RoomGroupError> {
+        match answer {
+            Ok(_) => Ok(()),
+            Err(RoomGroupError::LeafWaiting) => {
+                self.waits = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every leaf was asked: the row waits if any of them did.
+    fn done(self) -> Result<(), RoomGroupError> {
+        if self.waits {
+            Err(RoomGroupError::LeafWaiting)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// The door, counting nothing ([`RoomGroups::stage_join_uncounted`]).
 struct Uncounted(Arc<dyn LeafDoorPort>);
 
@@ -2146,6 +2185,7 @@ impl RoomGroupInner {
     ) -> Result<(Vec<String>, Vec<KeyPackage>), RoomGroupError> {
         let mut added = Vec::with_capacity(add.len());
         let mut packages = Vec::with_capacity(add.len());
+        let mut asked = LeavesAsked::default();
         for (member, kp) in add {
             let got = u16::from(kp.ciphersuite());
             if got != CIPHERSUITE_ID {
@@ -2158,10 +2198,14 @@ impl RoomGroupInner {
                 kp.leaf_node().credential(),
                 kp.leaf_node().signature_key().as_slice(),
                 Some(&member),
-            )?;
-            added.push(who.device);
-            packages.push(kp);
+            );
+            if let Ok(who) = &who {
+                added.push(who.device.clone());
+                packages.push(kp);
+            }
+            asked.ask(who)?;
         }
+        asked.done()?;
         Ok((added, packages))
     }
 
@@ -2689,16 +2733,18 @@ impl JoinCandidate {
         // in the cited Commit's past (which reads item 6's "no leaf whose
         // vouch's end is in the Commit's past" for vouches). Nothing is
         // persisted yet: a refusal here leaves this node as it was.
+        let mut asked = LeavesAsked::default();
         for m in group.members() {
-            check_door_leaf(
+            asked.ask(check_door_leaf(
                 door.as_ref(),
                 &door_group,
                 &m.credential,
                 &m.signature_key,
                 None,
                 at,
-            )?;
+            ))?;
         }
+        asked.done()?;
 
         // Every member the Welcome shows is 'added' as of the join, for the
         // joiner's own restart-signal bookkeeping (FSD §4.1).
@@ -4066,16 +4112,17 @@ fn door_check_staged(
             }
         }
     }
+    let mut asked = LeavesAsked::default();
     for add in staged.add_proposals() {
         let leaf = add.add_proposal().key_package().leaf_node();
-        check_door_leaf(
+        asked.ask(check_door_leaf(
             door,
             group,
             leaf.credential(),
             leaf.signature_key().as_slice(),
             None,
             at,
-        )?;
+        ))?;
     }
     for update in staged.update_proposals() {
         let leaf = update.update_proposal().leaf_node();
@@ -4086,16 +4133,16 @@ fn door_check_staged(
                 .map(|(_, m)| m.as_str()),
             _ => None,
         };
-        check_door_leaf(
+        asked.ask(check_door_leaf(
             door,
             group,
             leaf.credential(),
             leaf.signature_key().as_slice(),
             owner,
             at,
-        )?;
+        ))?;
     }
-    match staged.update_path_leaf_node() {
+    asked.ask(match staged.update_path_leaf_node() {
         Some(leaf) => check_door_leaf(
             door,
             group,
@@ -4103,7 +4150,7 @@ fn door_check_staged(
             leaf.signature_key().as_slice(),
             Some(&committer),
             at,
-        )?,
+        ),
         None => check_door_leaf(
             door,
             group,
@@ -4111,9 +4158,9 @@ fn door_check_staged(
             sender_key.unwrap_or_default(),
             Some(&committer),
             at,
-        )?,
-    };
-    Ok(())
+        ),
+    })?;
+    asked.done()
 }
 
 /// The KeyPackage a row's `message` carries (the `MlsMessage` framing edge
