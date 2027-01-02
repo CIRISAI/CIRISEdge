@@ -163,6 +163,8 @@ struct World {
     older: Arc<AtomicBool>,
     /// The pacers don't hear how the line is ([`LineEgress`]).
     deaf: Arc<AtomicBool>,
+    /// The nodes that have stopped ([`World::stop`]).
+    stopped: Arc<Mutex<HashSet<usize>>>,
 }
 
 impl World {
@@ -285,7 +287,17 @@ impl World {
             hub,
             older: Arc::new(AtomicBool::new(false)),
             deaf,
+            stopped: Arc::default(),
         }
+    }
+
+    /// `node` stops as a device does that loses its power or its network:
+    /// nothing it sends arrives, nothing sent to it does, its links stay up
+    /// and nobody is told. The control messages cross in this world beside
+    /// the network, so they are dropped here; the network loses the rest.
+    fn stop(&self, node: usize) {
+        lock(&self.stopped).insert(node);
+        self.net.roam(self.nodes[node].hash);
     }
 
     fn holds(&self, node: usize, epoch: u64) -> bool {
@@ -419,10 +431,16 @@ impl World {
             old.load(Ordering::Relaxed) && crate::call::wire::Carries::decode(bytes).is_some()
         };
         let (old_a, old_b) = (Arc::clone(&self.older), Arc::clone(&self.older));
+        // Nothing crosses to or from a node that has stopped.
+        let (gone_a, gone_b) = (Arc::clone(&self.stopped), Arc::clone(&self.stopped));
+        let cut = move |gone: &Mutex<HashSet<usize>>| {
+            let gone = lock(gone);
+            gone.contains(&a) || gone.contains(&b)
+        };
         tokio::spawn(async move {
             while let Some(f) = rx_a.recv().await {
                 if let Frame::Call { bytes } = f {
-                    if !unsaid(&old_a, &bytes) {
+                    if !unsaid(&old_a, &bytes) && !cut(&gone_a) {
                         into_b.on_call_frame(lb, &bytes);
                     }
                 }
@@ -432,7 +450,7 @@ impl World {
         tokio::spawn(async move {
             while let Some(f) = rx_b.recv().await {
                 if let Frame::Call { bytes } = f {
-                    if !unsaid(&old_b, &bytes) {
+                    if !unsaid(&old_b, &bytes) && !cut(&gone_b) {
                         into_a.on_call_frame(la, &bytes);
                     }
                 }
@@ -1599,10 +1617,11 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     };
     let line_bps = 1_000 * from_env("LINE", LINE_BPS / 1_000);
     let largest = from_env("PICTURE", BEST);
-    // `STOP=12`: at that second the member the phone sends the most to is
-    // taken off the network as a power cut does, with its links up. Another
-    // measurement: for how many seconds the viewers are without a picture
-    // (CIRISEdge#1332). The member that stopped is not counted as a viewer.
+    // `STOP=12`: at that second the member the phone sends the most to stops
+    // as a device does that loses its power, with its links up
+    // ([`World::stop`]). Another measurement: for how many seconds the
+    // viewers are without a picture (CIRISEdge#1332). The member that
+    // stopped is not counted as a viewer.
     let stop_at = u32::try_from(from_env("STOP", u64::MAX)).ok();
     let mut stopped: Option<usize> = None;
     let (w, links) = large_world(N).await;
@@ -1719,7 +1738,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             let most = legs.iter().max_by_key(|l| l.send_bps);
             let named = |l: &LegStats| w.nodes.iter().position(|n| *n.name == *l.member.0);
             if let Some(i) = most.and_then(named) {
-                w.net.vanish(w.nodes[i].hash);
+                w.stop(i);
                 stopped = Some(i);
             }
         }
