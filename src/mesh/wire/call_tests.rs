@@ -1273,7 +1273,25 @@ struct Class {
     /// The links that came up because a call asked for them: the node that
     /// asked, and the peer.
     dialled: Vec<(usize, usize)>,
+    /// For each voice: who speaks, the sound frames sent in the seconds
+    /// counted, and the listeners that were handed fewer than nine in ten of
+    /// them, with what they were handed.
+    deaf: Vec<(usize, u64, Vec<(usize, u64)>)>,
 }
+
+/// What a run of a class is given.
+#[derive(Clone, Copy)]
+struct ClassRun {
+    /// Whether the devices pass on a stream that is not their own.
+    relay: bool,
+    /// A student that speaks beside the teacher. Every other student takes
+    /// that student's sound alone.
+    speaker: Option<usize>,
+}
+
+/// Whoever speaks in a class sends a sound frame of 60 bytes so often (ms), as
+/// the hosts do.
+const CLASS_SOUND_MS: u64 = 20;
 
 /// The teacher of a class is its first member.
 const TEACHER: usize = 0;
@@ -1325,10 +1343,12 @@ async fn class_pictures(
 /// A class with whole call nodes: the nodes of `w`, linked and not yet in the
 /// call. Every student sends a small picture five times a second and shows
 /// the teacher alone; the teacher sends a whole picture and shows every
-/// student small. After twenty seconds, five are counted. A link that a call
-/// asks the runtime for comes up. `relay`: whether the devices pass on a
-/// stream that is not their own.
-async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
+/// student small. The teacher speaks: its stream carries sound as well, one
+/// stream with both, as a host publishes a camera with a microphone. After
+/// twenty seconds, five are counted. A link that a call asks the runtime for
+/// comes up.
+async fn class_over_the_wire(w: &mut World, run: ClassRun) -> Class {
+    let ClassRun { relay, speaker } = run;
     let n = w.nodes.len();
     let names: Vec<PeerRef> = w.nodes.iter().map(|n| PeerRef::new(n.name)).collect();
     let dials: Dials = Arc::default();
@@ -1346,17 +1366,28 @@ async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
     // Each node's host: it counts the frames it is handed, and says what it
     // shows of each stream as the stream is bound.
     let handed: Handed = Arc::default();
+    let sound_ms = CLASS_SOUND_MS;
+    let voices: Vec<usize> = std::iter::once(TEACHER).chain(speaker).collect();
+    // The sound frames each host is handed of each stream, and those each
+    // voice sent.
+    let heard: Arc<Mutex<HashMap<(usize, StreamId), u64>>> = Arc::default();
+    let spoken: Arc<Mutex<HashMap<usize, u64>>> = Arc::default();
     let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for (i, node) in w.nodes.iter().enumerate() {
-        let (wire, handed) = (node.wire.clone(), Arc::clone(&handed));
+        let (wire, handed, heard) = (node.wire.clone(), Arc::clone(&handed), Arc::clone(&heard));
         tokio::spawn(async move {
             while let Some(f) = wire.next_call_frame().await {
+                if f.codec == CodecClass::Opaque {
+                    *lock(&heard).entry((i, f.stream)).or_insert(0) += 1;
+                    continue;
+                }
                 let cell = (f.layer.spatial, f.layer.temporal, f.layer.quality);
                 *lock(&handed).entry((i, f.stream, cell)).or_insert(0) += 1;
             }
         });
         let (wire, failed) = (node.wire.clone(), Arc::clone(&failed));
         let teacher = names[TEACHER].clone();
+        let speaks = speaker.map(|s| names[s].clone());
         tokio::spawn(async move {
             while let Some(e) = wire.next_call_event().await {
                 let WireEvent::Call {
@@ -1373,6 +1404,8 @@ async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
                     wire.subscribe_track(stream, Some(LayerPolicy::BLINKING_DOT))
                 } else if publisher == teacher {
                     Ok(())
+                } else if Some(&publisher) == speaks.as_ref() {
+                    wire.subscribe_track(stream, Some(LayerPolicy::SOUND_ONLY))
                 } else {
                     wire.unsubscribe_track(stream)
                 };
@@ -1384,26 +1417,69 @@ async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
     }
 
     let mut streams = Vec::new();
-    for node in &w.nodes {
+    for (i, node) in w.nodes.iter().enumerate() {
+        let codecs = if voices.contains(&i) {
+            CodecMap::new([CodecToken::Av1, CodecToken::Opus])
+        } else {
+            CodecMap::new([CodecToken::Av1])
+        };
         let s = node
             .wire
-            .publish_track(
-                CodecMap::new([CodecToken::Av1]).unwrap(),
-                Framing::Fragments,
-                StreamKind::Media,
-            )
+            .publish_track(codecs.unwrap(), Framing::Fragments, StreamKind::Media)
             .await
             .unwrap();
         streams.push(s);
+    }
+    for v in &voices {
+        let (v, stream, spoken) = (*v, streams[*v], Arc::clone(&spoken));
+        let (wire, clock) = (w.nodes[v].wire.clone(), Arc::clone(&w.nodes[v].clock));
+        tokio::spawn(async move {
+            loop {
+                let frame = MediaFrame {
+                    codec: CodecClass::Opaque,
+                    layer: Layer::BASE,
+                    bytes: vec![0x5A; usize::try_from(3 * sound_ms).unwrap_or(60)],
+                    capture_ms: clock.now_ms(),
+                };
+                if wire.push_media(stream, frame).is_ok() {
+                    *lock(&spoken).entry(v).or_insert(0) += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(sound_ms)).await;
+            }
+        });
     }
     let mut dialled = Vec::new();
     class_pictures(w, &streams, &dials, &mut dialled, 100).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let before = lock(&handed).clone();
+    let (heard_before, spoken_before) = (lock(&heard).clone(), lock(&spoken).clone());
     let sent = 25;
     class_pictures(w, &streams, &dials, &mut dialled, sent).await;
+    let spoken_after = lock(&spoken).clone();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let after = lock(&handed).clone();
+    let heard_after = lock(&heard).clone();
+    // Each voice: what it sent in the seconds counted, and who was handed
+    // fewer than nine in ten of that. The second after them lets the last
+    // frames arrive, and more come in it, so a listener may hold more.
+    let deaf: Vec<(usize, u64, Vec<(usize, u64)>)> = voices
+        .iter()
+        .map(|v| {
+            let of = |m: &HashMap<usize, u64>| m.get(v).copied().unwrap_or(0);
+            let said = of(&spoken_after) - of(&spoken_before);
+            let got = |i: usize| {
+                let k = (i, streams[*v]);
+                let of = |m: &HashMap<(usize, StreamId), u64>| m.get(&k).copied().unwrap_or(0);
+                of(&heard_after) - of(&heard_before)
+            };
+            let short = (0..n)
+                .filter(|i| i != v)
+                .map(|i| (i, got(i)))
+                .filter(|(_, c)| *c * 10 < said * 9)
+                .collect();
+            (*v, said, short)
+        })
+        .collect();
     let got = |node: usize, stream: usize, layer: Layer| {
         let k = (
             node,
@@ -1429,15 +1505,29 @@ async fn class_over_the_wire(w: &mut World, relay: bool) -> Class {
             .sum(),
         failed: failed.load(Ordering::Relaxed),
         dialled,
+        deaf,
     }
 }
 
 /// What every run of a class has to show: the teacher's host is handed every
 /// picture of every student, every student's host every picture of the
-/// teacher, whole, no student's host a picture of another student, and no
-/// word of a host is refused.
+/// teacher, whole, no student's host a picture of another student, everybody
+/// at least nine in ten of the sound of whoever speaks, and no word of a host
+/// is refused.
 fn assert_class(c: &Class, w: &World) {
     let sent = c.sent;
+    println!(
+        "voices (who, sound frames sent in 5 s, listeners handed fewer than nine in ten): {:?}",
+        c.deaf
+    );
+    for (who, said, short) in &c.deaf {
+        assert!(*said > 0, "member {who} said nothing");
+        assert!(
+            short.is_empty(),
+            "of {said} sound frames of member {who} (listener, frames handed): {short:?}\n{:?}",
+            refused(w)
+        );
+    }
     assert!(
         c.short.is_empty(),
         "of {sent} pictures the teacher was handed (student, pictures): {:?}\n{:?}",
@@ -1467,11 +1557,13 @@ fn assert_class(c: &Class, w: &World) {
 /// cut, 16 to 21 a member, so most students have no link to the teacher.
 ///
 /// Every student sends a small picture five times a second and shows the
-/// teacher alone; the teacher sends a whole picture and shows every student
-/// small. After the call has settled, in five seconds the teacher's host is
-/// handed every picture of every student, every student's host every picture
-/// of the teacher, whole, and no student's host a picture of another student.
-/// No call asks the runtime for a link beyond those of its plan.
+/// teacher alone; the teacher sends a whole picture with sound, a frame
+/// every 20 ms, and shows every student small. After the call has settled, in
+/// five seconds the teacher's host is handed every picture of every student,
+/// every student's host every picture of the teacher, whole, and at least
+/// nine in ten of the teacher's sound, and no student's host a picture of
+/// another student. No call asks the runtime for a link beyond those of its
+/// plan.
 ///
 /// Would catch, beside what the run of the cores catches: a bound of the
 /// node's wire sized for 16 members (a link's queue of control messages, the
@@ -1481,7 +1573,11 @@ fn assert_class(c: &Class, w: &World) {
 #[ignore = "one of the two calls the release has to hold (CIRISEdge#1325): slow, run with --ignored"]
 async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() {
     let (mut w, links) = large_world(50).await;
-    let c = class_over_the_wire(&mut w, true).await;
+    let run = ClassRun {
+        relay: true,
+        speaker: None,
+    };
+    let c = class_over_the_wire(&mut w, run).await;
     println!(
         "class of 50 over the wire: {links} links; {} pictures each in 5 s; the teacher is short of {} \
          students; {} students are short of the teacher; links asked for beyond the plan: {}; refusals \
@@ -1498,6 +1594,40 @@ async fn a_class_of_fifty_over_the_nodes_wire_the_teacher_shows_every_student() 
         "where the devices relay no link is asked for beyond the plan (node, peer): {:?}",
         c.dialled
     );
+}
+
+/// **A student speaks in a class of 50, over the nodes' own wire.** The class
+/// above, and student 7 speaks beside the teacher: its stream carries sound
+/// too. Every other student takes that student's sound alone, and the
+/// teacher shows it small as before.
+///
+/// Everybody is handed at least nine in ten of both voices, and no student's
+/// host a picture of another student: not the students either whose devices
+/// pass the speaker's picture on to the teacher.
+///
+/// Would catch: a node that hands its own host the layers it takes of a
+/// stream for others, 175 pictures of the speaker in five seconds to hosts
+/// that had asked for the sound alone (CIRISEdge#1334); and a relay that
+/// passes on the picture and not the sound.
+#[tokio::test(start_paused = true)]
+#[ignore = "the class with a student who speaks (CIRISEdge#1334): slow, run with --ignored"]
+async fn a_class_of_fifty_over_the_nodes_wire_hears_a_student_who_speaks() {
+    const SPEAKER: usize = 7;
+    let (mut w, links) = large_world(50).await;
+    let run = ClassRun {
+        relay: true,
+        speaker: Some(SPEAKER),
+    };
+    let c = class_over_the_wire(&mut w, run).await;
+    println!(
+        "class of 50 over the wire, student {SPEAKER} speaks: {links} links; {} pictures each in 5 s; links \
+         asked for beyond the plan: {:?}; refusals counted: {:?}",
+        c.sent,
+        c.dialled,
+        refused(&w),
+    );
+    assert_eq!(c.deaf.len(), 2, "the teacher and the student speak");
+    assert_class(&c, &w);
 }
 
 /// **A class of 50 whose devices pass nothing on, over the nodes' own wire.**
@@ -1520,7 +1650,11 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
     let planned = (1..N)
         .filter(|b| w.ends.contains_key(&(TEACHER, *b)))
         .count();
-    let c = class_over_the_wire(&mut w, false).await;
+    let run = ClassRun {
+        relay: false,
+        speaker: None,
+    };
+    let c = class_over_the_wire(&mut w, run).await;
     let of_teacher = (1..N)
         .filter(|b| w.ends.contains_key(&(TEACHER, *b)))
         .count();
