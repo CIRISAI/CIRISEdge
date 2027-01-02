@@ -1273,11 +1273,14 @@ struct Class {
     /// The links that came up because a call asked for them: the node that
     /// asked, and the peer.
     dialled: Vec<(usize, usize)>,
-    /// For each voice: who speaks, the sound frames sent in the seconds
-    /// counted, and the listeners that were handed fewer than nine in ten of
-    /// them, with what they were handed.
-    deaf: Vec<(usize, u64, Vec<(usize, u64)>)>,
+    /// Each voice of the class, and who was short of it.
+    deaf: Vec<Voice>,
 }
+
+/// One voice of a class: who speaks, the sound frames sent in the seconds
+/// counted, and the listeners that were handed fewer than nine in ten of
+/// them, with what they were handed.
+type Voice = (usize, u64, Vec<(usize, u64)>);
 
 /// What a run of a class is given.
 #[derive(Clone, Copy)]
@@ -1462,7 +1465,7 @@ async fn class_over_the_wire(w: &mut World, run: ClassRun) -> Class {
     // Each voice: what it sent in the seconds counted, and who was handed
     // fewer than nine in ten of that. The second after them lets the last
     // frames arrive, and more come in it, so a listener may hold more.
-    let deaf: Vec<(usize, u64, Vec<(usize, u64)>)> = voices
+    let deaf: Vec<Voice> = voices
         .iter()
         .map(|v| {
             let of = |m: &HashMap<usize, u64>| m.get(v).copied().unwrap_or(0);
