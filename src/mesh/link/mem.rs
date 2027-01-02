@@ -186,6 +186,16 @@ impl MemNet {
         lock(&self.shared.dg).set_model(from, to, model);
     }
 
+    /// How long what `node` sends now waits on its uplink before it goes
+    /// (ms): the queue of a capped uplink ([`DatagramModel::uplink`]), which
+    /// everything the node sends to anybody goes through. For a test that
+    /// gives a node the gauges its link layer would read on such a line.
+    #[must_use]
+    pub fn uplink_wait_ms(&self, node: [u8; 16]) -> u64 {
+        let wait = lock(&self.shared.dg).uplink_wait(node, tokio::time::Instant::now());
+        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Drop the next `n` datagrams `from` sends to `to`. They are numbered,
     /// so the receiver sees a gap.
     pub fn lose_next_datagrams(&self, from: [u8; 16], to: [u8; 16], n: u64) {

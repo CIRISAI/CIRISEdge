@@ -1541,6 +1541,12 @@ async fn a_class_of_fifty_whose_devices_pass_nothing_on_over_the_nodes_wire() {
 /// of the call's cut, so most viewers have no link to the phone and none to
 /// the member it sends to.
 ///
+/// One thing the run says for the world it runs in: how old the oldest
+/// unproved control message on each of the phone's links is. On a real line
+/// control messages wait in the same queue as the pictures, and that age is
+/// how a node's call learns its uplink is full; here they go beside the
+/// modelled line, so the run sets the age to the length of the uplink's queue.
+///
 /// Would catch, beside what the run of the cores catches: a node whose call
 /// does not hear what its pacer found, so that the phone sends a copy to
 /// every link that asks; and a relay that passes the stream on slower than it
@@ -1610,10 +1616,33 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             }
         });
     }
+    // What the phone's link layer would read on such a line. A control message
+    // goes through the same uplink as the pictures and is proved when it is
+    // through, so the oldest unproved one on every link is as old as the queue
+    // on the uplink is long. In this world the control messages go beside the
+    // modelled line, so the run says it for them.
+    {
+        let (net, mem, hash) = (w.net.clone(), phone.mem.clone(), phone.hash);
+        let links: Vec<LinkHandle> = (1..N)
+            .filter_map(|b| w.ends.get(&(PHONE, b)).map(|e| e.link))
+            .collect();
+        tokio::spawn(async move {
+            loop {
+                let queue = u32::try_from(net.uplink_wait_ms(hash)).unwrap_or(u32::MAX);
+                for l in &links {
+                    mem.set_link_gauges(*l, Some(1), (queue >= 50).then_some(queue));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
     let began = phone.clock.now_ms();
     let counts = || -> Vec<u64> { lock(&heard).iter().map(|h| h.0).collect() };
     // For each second: to how many members the phone sent media, the bytes of
-    // a picture, and how many viewers were handed a picture in it.
+    // a picture, how many viewers were handed a picture in it, how long the
+    // queue on the uplink was, and what the far ends said of the line.
+    let mut queued: Vec<u64> = Vec::new();
+    let mut lines: Vec<Option<(u64, u64)>> = Vec::new();
     let mut copies: Vec<usize> = Vec::new();
     let mut sizes: Vec<usize> = Vec::new();
     let mut seeing: Vec<usize> = Vec::new();
@@ -1645,6 +1674,14 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             let now = counts();
             seeing.push((1..N).filter(|i| now[*i] > second[*i]).count());
             second = now;
+            queued.push(w.net.uplink_wait_ms(phone.hash));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bits/s
+            lines.push(phone.wire.line().map(|l| {
+                (
+                    l.queue_ms,
+                    l.through_bps.map_or(0, |b| b.round() as u64 / 1_000),
+                )
+            }));
         }
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1671,7 +1708,8 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         .collect();
     println!(
         "stream to {} viewers over the wire: {links} links; in each second the phone sent media to {copies:?} \
-         members, a picture was {sizes:?} bytes, and {seeing:?} viewers were handed one; the last viewer's first \
+         members, a picture was {sizes:?} bytes, {seeing:?} viewers were handed one, {queued:?} ms stood on the \
+         uplink, and the far ends said of the line (queue ms, kbit/s through) {lines:?}; the last viewer's first \
          picture was sent {} ms after the start; refusals counted: {:?}; the phone counted {said:?}",
         N - 1,
         first.saturating_sub(began),

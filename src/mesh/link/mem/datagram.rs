@@ -390,6 +390,15 @@ impl DgState {
         self.dir(from, to).model = m;
     }
 
+    /// How long a datagram handed to `node`'s uplink at `now` waits before it
+    /// goes ([`DatagramModel::uplink`]). Nothing where the uplink is free.
+    pub(super) fn uplink_wait(&self, node: Dest, now: Instant) -> Duration {
+        self.uplinks
+            .get(&node)
+            .and_then(|u| u.free)
+            .map_or(Duration::ZERO, |free| free.saturating_duration_since(now))
+    }
+
     pub(super) fn lose_next(&mut self, from: Dest, to: Dest, n: u64) {
         self.dir(from, to).lose_next = n;
     }
