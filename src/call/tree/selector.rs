@@ -2035,6 +2035,10 @@ impl<P: PeerRef> ParentSelector<P> {
                     && c.link == Link::Standby
                     && c.eligible
                     && self.members.contains(s)
+                    // One that stopped offering is gone, as any candidate is
+                    // ([`Self::offer_fresh`]): its link may be up and its
+                    // last offer may say that it has room for good.
+                    && self.offer_fresh(now_ms, s)
                     && (now_ms >= c.backoff_until || self.offers_room_again(now_ms, c))
                     // The loop guard: never a standby that now hears the
                     // stream through this node.
@@ -2196,10 +2200,15 @@ impl<P: PeerRef> ParentSelector<P> {
             // A standby under this node (its offer's ancestry holds it)
             // could never take over: drop it like a down one.
             let looped = c.offer.as_ref().is_some_and(|o| o.ancestry.contains(&me));
+            // A member that stopped offering is no standby either: where the
+            // primary hangs on the same member, nothing arrives on any path
+            // and the standby's silence is never read.
+            let gone = !canonical && !self.offer_fresh(now_ms, &s);
             if c.health.state() == PeerState::Down
                 || (!canonical && !self.members.contains(&s))
                 || !c.eligible
                 || looped
+                || gone
             {
                 self.standby = None;
                 out.push(self.drop_parent(now_ms, &s, rng, log, "standby down or ineligible"));
@@ -2612,6 +2621,78 @@ mod tests {
                 }),
                 "promoted its own descendant: {acts:?}"
             );
+        }
+    }
+
+    /// A standby that stopped offering is not asked to take over, and is not
+    /// kept. 2 is the primary and 3, a relay under 2, the standby. Both fall
+    /// silent at once, as they do where both hang on a member that stopped:
+    /// 2 goes on offering and answers when it is asked again, 3 says nothing
+    /// any more. While 3's last offer is fresh it stays the standby. At the
+    /// first tick at which that offer is as old as that of a candidate read
+    /// as gone, the primary's link goes: 3 is not asked to take over, at that
+    /// tick or later, and it is the standby no longer.
+    ///
+    /// Would catch: a viewer asking a member that stopped to take over, every
+    /// three seconds, for as long as that member's link stays up. Two of 100
+    /// viewers in the run with whole nodes were left so: their standby was
+    /// the relay that stopped, and their primary took the stream from it
+    /// (CIRISEdge#1332).
+    #[test]
+    fn a_standby_that_stopped_offering_is_not_promoted_and_not_kept() {
+        let mut cfg = ControllerConfig::interactive();
+        cfg.direct_first = true;
+        cfg.jitter = false;
+        // As a call has it: where nothing arrives on any path the stream is
+        // idle, and nobody's silence.
+        cfg.idle_aware_silence = true;
+        let mut s = ParentSelector::new(1u32, cfg.clone(), true);
+        s.set_members([1u32, 2, 3]);
+        let (mut rng, mut log) = (SplitMix64(5), DecisionLog::default());
+        let _ = drive(&mut s, &cfg, 0, 4_000, &[(2, 4, 20.0)]);
+        assert_eq!(s.primary(), Some(&2), "the premise: on the publisher");
+        // 3 offers as a relay under 2 and becomes this node's standby.
+        let (mut t, mut last_offer) = (4_000, 0);
+        while t < 12_000 && s.standby() != Some(&3) {
+            s.on_offer(t, offer(2, 4, &cfg), 20.0, &mut log);
+            s.on_offer(t, relay_offer(3, &cfg), 5.0, &mut log);
+            last_offer = t;
+            for a in s.tick(t, &mut rng, &mut log) {
+                if let SelectorAction::Subscribe { parent, role } = a {
+                    let d = AdmitDecision::Admit { role };
+                    let _ = s.on_decision(t, &parent, &d, &mut rng, &mut log);
+                }
+            }
+            t += 250;
+        }
+        assert_eq!(s.standby(), Some(&3), "the premise: 3 is the standby");
+        // Nothing arrives any more. 2 offers and answers, 3 does neither.
+        let to_three = |acts: &[SelectorAction<u32>]| {
+            let asked = SelectorAction::Subscribe {
+                parent: 3,
+                role: Role::Primary,
+            };
+            acts.contains(&asked)
+        };
+        while t <= last_offer + cfg.down_silence_ms {
+            if t.is_multiple_of(1_000) {
+                s.on_offer(t, offer(2, 4, &cfg), 20.0, &mut log);
+            }
+            for a in s.tick(t, &mut rng, &mut log) {
+                if let SelectorAction::Subscribe { parent: 2, role } = a {
+                    let d = AdmitDecision::Admit { role };
+                    let _ = s.on_decision(t, &2, &d, &mut rng, &mut log);
+                }
+            }
+            assert_eq!(s.primary(), Some(&2), "the one that answers is kept");
+            assert_eq!(s.standby(), Some(&3), "fresh at {t}");
+            t += 250;
+        }
+        s.on_link_down(t, &2, &mut log);
+        for k in 0..16u64 {
+            let acts = s.tick(t + k * 250, &mut rng, &mut log);
+            assert!(!to_three(&acts), "asked the one that stopped: {acts:?}");
+            assert_ne!(s.standby(), Some(&3), "the one that stopped is left");
         }
     }
 
