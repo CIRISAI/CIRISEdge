@@ -2497,3 +2497,54 @@ fn a_line_without_room_holds_nothing_in_a_call_of_one_cell() {
     r.run(11_000, &[(0, sp)]);
     assert_eq!(copies(&r).len(), 5, "as before: {:?}", copies(&r));
 }
+
+/// **The line's verdict does not wait for the window.** A call of 20; all
+/// five take P's stream from P. P's budget comes into force and leaves media
+/// what one copy takes. Within half a second P sends to one, and the four it
+/// gave up are told so. A window of the meter is a second.
+///
+/// Would catch: a verdict that is folded only when a window ends, so that a
+/// phone sent a copy its line does not carry for most of a second after its
+/// budget knew the line (measured with whole call nodes).
+#[test]
+fn the_lines_verdict_does_not_wait_for_the_window() {
+    let (mut r, sp) = six_around_a_publisher(20);
+    r.run(20_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 5);
+    let shed = |r: &Room| counted(r, 0, super::labels::ALM_SHED);
+    assert_eq!(shed(&r), 0);
+    r.line.insert(0, 60_000.0);
+    r.run(500, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 1, "at {} ms: {:?}", r.now, copies(&r));
+    assert_eq!(shed(&r), 4);
+    // And once: the windows that follow give nobody up.
+    r.run(10_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 1);
+    assert_eq!(shed(&r), 4);
+}
+
+/// **The verdict that does not wait is folded once.** A call of 20, and P's
+/// line carries less than one copy. P keeps the one member it has to keep, so
+/// the line stays short of what is promised for as long as the call runs. The
+/// verdict is folded at the tick the budget comes into force, and after it
+/// once a window, as before: five times in the four seconds that follow, not
+/// at each of their sixteen ticks.
+///
+/// Would catch: a verdict folded at every tick while the line is short, each
+/// one a failed probe to the rule that waits twice as long after one.
+#[test]
+fn a_line_that_stays_short_is_folded_once_a_window() {
+    let (mut r, sp) = six_around_a_publisher(20);
+    r.run(20_000, &[(0, sp)]);
+    let said = |r: &Room| {
+        let tail = r.nodes[0].log_tail();
+        tail.lines()
+            .filter(|l| l.contains("Ceiling") && l.contains("congested"))
+            .count()
+    };
+    assert_eq!(said(&r), 0);
+    r.line.insert(0, 5_000.0);
+    r.run(4_000, &[(0, sp)]);
+    assert_eq!(copies(&r).len(), 1, "the one it has to keep");
+    assert_eq!(said(&r), 5, "{}", r.nodes[0].log_tail());
+}

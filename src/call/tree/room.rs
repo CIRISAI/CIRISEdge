@@ -691,6 +691,9 @@ pub(super) struct AlmState {
     /// Until when nothing widens because the line has no room
     /// ([`Self::on_no_room`]).
     no_room_until_ms: u64,
+    /// The line carried less than was promised when a window was last
+    /// folded ([`Self::line_newly_short`]).
+    line_short: bool,
     /// 45.3 row DR — [`UplinkDrain`].
     drain: UplinkDrain,
     /// Test seam: rows DR, STALE and AGE off (the backlog is still read).
@@ -949,6 +952,7 @@ impl AlmState {
             budget_in_force: false,
             line_bps: None,
             no_room_until_ms: 0,
+            line_short: false,
             drain: UplinkDrain::default(),
             drain_off_for_test: false,
             pending_out: Vec::new(),
@@ -1163,6 +1167,17 @@ impl AlmState {
         for a in self.relays.values_mut() {
             a.hold_probe(until);
         }
+    }
+
+    /// The line carries less than is promised on it, and did not when a
+    /// window was last folded: the budget has come into force, or has fallen.
+    /// The members that are one too many are given up at this tick. A window
+    /// is a second, and for as long a phone sent a copy its line did not
+    /// carry, after it knew.
+    #[allow(clippy::cast_precision_loss)] // bits/s, far below 2^52
+    fn line_newly_short(&self) -> bool {
+        let short = |line: f64| self.promised_bps() as f64 > line;
+        !self.line_short && self.line_verdict().is_some_and(short)
     }
 
     /// Every admission on this uplink commits no more than the line carries
@@ -1906,6 +1921,7 @@ impl AlmState {
             budget_in_force: _,
             line_bps: _,
             no_room_until_ms: _,
+            line_short: _,
             drain: _,
             drain_off_for_test: _,
             estimate_age_ms: _,
@@ -3228,6 +3244,7 @@ impl AlmState {
         let over = self
             .line_verdict()
             .filter(|line| self.promised_bps() as f64 > *line);
+        self.line_short = over.is_some();
         if let Some(line) = over {
             w.congested = true;
             w.capacity_bps = Some(w.capacity_bps.map_or(line, |c| c.min(line)));
@@ -3343,6 +3360,19 @@ impl AlmState {
         // C2: one egress window feeds every admission on this uplink.
         if let Some(w) = self.egress.roll(now) {
             let shed = self.fold_egress_window(now, w);
+            out.extend(shed);
+        } else if self.line_newly_short() {
+            // The line's own verdict does not wait for the window to end: it
+            // is folded now, with a window that says nothing of its own.
+            let quiet = EgressWindow {
+                sent_bps: 0.0,
+                delivered_bps: 0.0,
+                dropped_bytes: 0,
+                max_queue_ms: 0.0,
+                congested: false,
+                capacity_bps: None,
+            };
+            let shed = self.fold_egress_window(now, quiet);
             out.extend(shed);
         }
 
