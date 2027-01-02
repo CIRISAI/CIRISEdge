@@ -1577,10 +1577,19 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         let log = tracing_subscriber::fmt().with_env_filter(filter);
         let _ = log.with_ansi(false).try_init();
     }
+    // Another phone, for a measurement: `LINE=220` is its line in kbit/s and
+    // `PICTURE=1400` the largest picture its camera makes, in bytes. What the
+    // release has to hold is the run with neither set.
+    let from_env = |name: &str, or: u64| {
+        let v = std::env::var(name).ok();
+        v.and_then(|v| v.parse::<u64>().ok()).unwrap_or(or)
+    };
+    let line_bps = 1_000 * from_env("LINE", LINE_BPS / 1_000);
+    let largest = from_env("PICTURE", 700);
     let (w, links) = large_world(N).await;
     for to in w.nodes.iter().skip(1) {
         let model = crate::mesh::link::mem::DatagramModel {
-            rate_bps: Some(LINE_BPS),
+            rate_bps: Some(line_bps),
             uplink: true,
             overhead: 97,
             max_age_ms: 8_000,
@@ -1666,6 +1675,8 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
     let mut paced: Vec<(Option<u64>, Option<u64>, u32, u64, u64)> = Vec::new();
     let mut copies: Vec<usize> = Vec::new();
     let mut sizes: Vec<usize> = Vec::new();
+    // The target the call named, kbit/s: none before the first.
+    let mut targets: Vec<Option<u64>> = Vec::new();
     let mut seeing: Vec<usize> = Vec::new();
     let mut before = counts();
     let mut second = counts();
@@ -1709,7 +1720,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             ));
         }
         let told = target.load(Ordering::Relaxed);
-        let len = usize::try_from((told / 8 / 14).clamp(100, 700)).unwrap();
+        let len = usize::try_from((told / 8 / 14).clamp(100, largest)).unwrap();
         phone
             .wire
             .push_media(
@@ -1727,6 +1738,7 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
             let legs = phone.wire.call_leg_stats();
             copies.push(legs.iter().filter(|l| l.send_bps > 10_000).count());
             sizes.push(len);
+            targets.push((told != u64::MAX).then_some(told / 1_000));
             let now = counts();
             seeing.push((1..N).filter(|i| now[*i] > second[*i]).count());
             second = now;
@@ -1781,11 +1793,13 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         w.net.datagram_stats(phone.hash),
     );
     println!(
-        "stream to {} viewers over the wire: {links} links; in each second the phone sent media to {copies:?} \
-         members, a picture was {sizes:?} bytes, {seeing:?} viewers were handed one, {queued:?} ms stood on the \
+        "stream to {} viewers over the wire, the phone's line {} kbit/s: {links} links; in each second the phone \
+         sent media to {copies:?} \
+         members, a picture was {sizes:?} bytes (told {targets:?} kbit/s), {seeing:?} viewers were handed one, {queued:?} ms stood on the \
          uplink, and the far ends said of the line (queue ms, kbit/s through) {lines:?}; the last viewer's first \
          picture was sent {} ms after the start; refusals counted: {:?}; the phone counted {said:?}",
         N - 1,
+        line_bps / 1_000,
         first.saturating_sub(began),
         refused(&w),
     );
@@ -1804,7 +1818,9 @@ async fn one_phones_stream_over_the_nodes_wire_reaches_a_hundred_viewers_over_on
         "the phone sent to nobody in {never} seconds: {copies:?}"
     );
     assert!(
-        sizes.iter().all(|s| *s == 700),
+        sizes
+            .iter()
+            .all(|s| u64::try_from(*s).ok() == Some(largest)),
         "the phone was told to make its picture smaller: {sizes:?}"
     );
 }
