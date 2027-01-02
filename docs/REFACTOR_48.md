@@ -27,6 +27,11 @@ carries it on. **Where this section and a later one differ, this one holds.** Th
   every platform has a release with the refactor out**; `src/mesh/direct.rs` carries the TODO.
 - The findings that were kept out of public text are issues now, and every item of this page has one. What Edge 48 waits
   for is CIRISEdge#1320; the owner's open decisions are CIRISEdge#1311.
+- **Two calls are the gate of the release** (CIRISEdge#1325). A class of 50 whose teacher shows all the students at
+  once. And one slow phone's stream taken by 100 viewers: the phone sends one copy, to an ordinary member's device, and
+  everybody else takes the stream from that device and from those behind it. Neither works today: a call is built for 16
+  people with every pair linked. What stops them, each by its place in the code, what the model says of the links they
+  need, and the order of the work are in [`FSD/CALL_CELLS_MODEL.md`](../FSD/CALL_CELLS_MODEL.md), section 8.
 
 **Where it lives now**
 
@@ -364,6 +369,8 @@ Edge 48 is not released before all of these hold:
 - [ ] a 47.x node and a 48 node exchange rows, files and a call;
 - [ ] a 63.x store that Persist's mover has moved passes Edge's suite;
 - [ ] pictures come whole with a rate set on Windows and macOS;
+- [ ] a class of 50: the teacher is handed all 49 pictures, and no student is sent one it does not show (CIRISEdge#1325);
+- [ ] one phone's stream to 100 viewers: the phone sends one copy, and all 100 are handed the stream (CIRISEdge#1325);
 - [ ] the threat model is written anew for this line ([`THREAT_MODEL.md`](THREAT_MODEL.md) describes
   44.x and has only the new surface added);
 - [ ] it is in `CIRISAI/CIRISEdge`.
